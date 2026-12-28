@@ -53,13 +53,6 @@ export default function Navbar() {
                 / {settings.phone_secondary}
               </a>
             )}
-            <Link
-              to="/admin"
-              className="inline-flex items-center gap-1 text-gray-500 hover:text-black transition-colors"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-[#B89748]" />
-              <span>Admin</span>
-            </Link>
           </div>
         </div>
       </div>

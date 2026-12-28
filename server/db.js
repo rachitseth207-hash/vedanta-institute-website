@@ -11,8 +11,57 @@ if (!fs.existsSync(dataDir)) {
 const dbPath = path.join(dataDir, 'vedanta.db');
 const db = new DatabaseSync(dbPath);
 
-function hashPassword(password, salt = 'vedanta_institute_salt_2026') {
-  return crypto.scryptSync(password, salt, 64).toString('hex');
+const LEGACY_SALT = 'vedanta_institute_salt_2026';
+const DEFAULT_AUTHORIZED_ADMIN_EMAILS = ['rachitseth207@gmail.com'];
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || typeof storedHash !== 'string') return false;
+  if (storedHash === 'PASSWORD_NOT_SET') return false;
+  if (storedHash.startsWith('scrypt:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    const derived = crypto.scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(hexHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  // Backward-compatible verification for legacy scrypt hash (without changing stored credentials)
+  const derived = crypto.scryptSync(String(password), LEGACY_SALT, 64);
+  const expected = Buffer.from(storedHash, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function getAuthorizedAdminEmails() {
+  const raw = process.env.AUTHORIZED_ADMIN_EMAILS;
+  if (raw && raw.trim().length > 0) {
+    return raw
+      .split(',')
+      .map(e => normalizeEmail(e))
+      .filter(Boolean);
+  }
+  return [...DEFAULT_AUTHORIZED_ADMIN_EMAILS];
+}
+
+function isEmailAuthorized(email) {
+  const allowlist = getAuthorizedAdminEmails();
+  const normalized = normalizeEmail(email);
+  return Boolean(normalized) && allowlist.includes(normalized);
+}
+
+function hashSessionToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
 function initDb() {
@@ -20,8 +69,26 @@ function initDb() {
     CREATE TABLE IF NOT EXISTS admin_users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT UNIQUE NOT NULL,
+      email TEXT,
+      role TEXT NOT NULL DEFAULT 'user',
+      is_active INTEGER NOT NULL DEFAULT 1,
       password_hash TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      last_login_at TEXT,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      role TEXT NOT NULL,
+      ip_address TEXT DEFAULT '',
+      user_agent TEXT DEFAULT '',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      expires_at INTEGER NOT NULL,
+      revoked_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES admin_users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS settings (
@@ -100,13 +167,45 @@ function initDb() {
     );
   `);
 
-  // Seed default admin if none exists
+  // Non-destructive migration for existing admin_users table
+  const adminCols = db.prepare('PRAGMA table_info(admin_users)').all().map(c => c.name);
+  if (!adminCols.includes('email')) {
+    db.exec('ALTER TABLE admin_users ADD COLUMN email TEXT');
+  }
+  if (!adminCols.includes('role')) {
+    db.exec("ALTER TABLE admin_users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'");
+  }
+  if (!adminCols.includes('is_active')) {
+    db.exec('ALTER TABLE admin_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!adminCols.includes('created_at')) {
+    db.exec('ALTER TABLE admin_users ADD COLUMN created_at TEXT');
+    db.exec('UPDATE admin_users SET created_at = updated_at WHERE created_at IS NULL');
+  }
+  if (!adminCols.includes('last_login_at')) {
+    db.exec('ALTER TABLE admin_users ADD COLUMN last_login_at TEXT');
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_email
+    ON admin_users(email)
+    WHERE email IS NOT NULL AND email != ''
+  `);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+  `);
+
+  // Seed initial admin only from environment variables (never hardcode default credentials)
   const adminCount = db.prepare('SELECT COUNT(*) as count FROM admin_users').get().count;
   if (adminCount === 0) {
-    db.prepare('INSERT INTO admin_users (username, password_hash) VALUES (?, ?)').run(
-      'admin',
-      hashPassword('vedanta@2026')
-    );
+    const initialEmail = normalizeEmail(process.env.INITIAL_ADMIN_EMAIL || '');
+    const initialPassword = process.env.INITIAL_ADMIN_PASSWORD || '';
+    if (initialEmail && initialPassword && initialPassword.length >= 10) {
+      db.prepare(`
+        INSERT INTO admin_users (username, email, role, is_active, password_hash)
+        VALUES (?, ?, 'admin', 1, ?)
+      `).run(initialEmail, initialEmail, hashPassword(initialPassword));
+    }
   }
 
   // Seed default settings
@@ -534,6 +633,11 @@ initDb();
 
 module.exports = {
   db,
-  hashPassword
+  hashPassword,
+  verifyPassword,
+  normalizeEmail,
+  getAuthorizedAdminEmails,
+  isEmailAuthorized,
+  hashSessionToken
 };
 

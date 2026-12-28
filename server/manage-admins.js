@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+/**
+ * Owner-only CLI tool for managing Vedanta Institute admin/user accounts.
+ * Usage:
+ *   node server/manage-admins.js list
+ *   node server/manage-admins.js add-admin <email> <password>
+ *   node server/manage-admins.js add-user <email> <password>
+ *   node server/manage-admins.js set-role <email-or-username> <admin|user>
+ *   node server/manage-admins.js set-active <email-or-username> <true|false>
+ *   node server/manage-admins.js set-password <email-or-username> <newPassword>
+ *
+ * Passwords are ALWAYS hashed with a random per-user salt (scrypt).
+ * Public registration is intentionally disabled on the website.
+ */
+
+const { db, hashPassword, normalizeEmail } = require('./db');
+
+const [, , command, arg1, arg2] = process.argv;
+
+function findAccount(identifier) {
+  const norm = normalizeEmail(identifier);
+  return db.prepare(`
+    SELECT id, username, email, role, is_active, created_at, last_login_at
+    FROM admin_users
+    WHERE LOWER(email) = ? OR LOWER(username) = ?
+    LIMIT 1
+  `).get(norm, norm);
+}
+
+function revokeAllSessions(userId) {
+  db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL').run(userId);
+}
+
+switch (command) {
+  case 'list': {
+    const rows = db.prepare(`
+      SELECT id, username, email, role, is_active, created_at, last_login_at
+      FROM admin_users
+      ORDER BY id ASC
+    `).all();
+    console.table(rows.map(r => ({
+      id: r.id,
+      username: r.username,
+      email: r.email || '(not set)',
+      role: r.role,
+      active: Boolean(r.is_active),
+      last_login_at: r.last_login_at || '(never)'
+    })));
+    break;
+  }
+
+  case 'add-admin':
+  case 'add-user': {
+    const email = normalizeEmail(arg1);
+    const password = arg2 || '';
+    const role = command === 'add-admin' ? 'admin' : 'user';
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      console.error('Error: Provide a valid email address.');
+      process.exit(1);
+    }
+    if (password.length < 10) {
+      console.error('Error: Password must be at least 10 characters long.');
+      process.exit(1);
+    }
+    if (findAccount(email)) {
+      console.error(`Error: Account already exists for ${email}`);
+      process.exit(1);
+    }
+    db.prepare(`
+      INSERT INTO admin_users (username, email, role, is_active, password_hash)
+      VALUES (?, ?, ?, 1, ?)
+    `).run(email, email, role, hashPassword(password));
+    console.log(`Created ${role} account for ${email} (password stored as salted scrypt hash).`);
+    break;
+  }
+
+  case 'set-role': {
+    const account = findAccount(arg1);
+    if (!account) {
+      console.error('Error: Account not found.');
+      process.exit(1);
+    }
+    if (arg2 !== 'admin' && arg2 !== 'user') {
+      console.error('Error: Role must be "admin" or "user".');
+      process.exit(1);
+    }
+    db.prepare('UPDATE admin_users SET role = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(arg2, account.id);
+    if (arg2 !== 'admin') revokeAllSessions(account.id);
+    console.log(`Updated role for ${account.email || account.username} to "${arg2}".`);
+    break;
+  }
+
+  case 'set-active': {
+    const account = findAccount(arg1);
+    if (!account) {
+      console.error('Error: Account not found.');
+      process.exit(1);
+    }
+    if (arg2 !== 'true' && arg2 !== 'false') {
+      console.error('Error: Value must be "true" or "false".');
+      process.exit(1);
+    }
+    const active = arg2 === 'true' ? 1 : 0;
+    db.prepare('UPDATE admin_users SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(active, account.id);
+    if (!active) revokeAllSessions(account.id);
+    console.log(`Set active=${arg2} for ${account.email || account.username}.`);
+    break;
+  }
+
+  case 'set-password': {
+    const account = findAccount(arg1);
+    if (!account) {
+      console.error('Error: Account not found.');
+      process.exit(1);
+    }
+    if (!arg2 || arg2.length < 10) {
+      console.error('Error: New password must be at least 10 characters long.');
+      process.exit(1);
+    }
+    db.prepare('UPDATE admin_users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+      hashPassword(arg2),
+      account.id
+    );
+    revokeAllSessions(account.id);
+    console.log(`Password updated and all active sessions revoked for ${account.email || account.username}.`);
+    break;
+  }
+
+  default:
+    console.log(`Usage:
+  node server/manage-admins.js list
+  node server/manage-admins.js add-admin <email> <password>
+  node server/manage-admins.js add-user <email> <password>
+  node server/manage-admins.js set-role <email-or-username> <admin|user>
+  node server/manage-admins.js set-active <email-or-username> <true|false>
+  node server/manage-admins.js set-password <email-or-username> <newPassword>`);
+    process.exit(1);
+}

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useInstitute } from '../context/InstituteContext';
 
-const TOKEN_KEY = 'vedanta_admin_token';
+// Authentication uses HttpOnly session cookies managed exclusively by the backend.
 
 // Helper to convert uploaded File to Base64 data URL
 function fileToDataUrl(file) {
@@ -47,12 +47,22 @@ export default function AdminDashboardPage() {
     refreshData
   } = useInstitute();
 
-  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || '');
   const [authVerified, setAuthVerified] = useState(false);
-  const [loginForm, setLoginForm] = useState({ username: 'admin', password: '' });
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentAdmin, setCurrentAdmin] = useState(null);
+  const [emailAllowlistEnabled, setEmailAllowlistEnabled] = useState(false);
+  const [loginForm, setLoginForm] = useState({ email: '', password: '' });
   const [loginError, setLoginError] = useState('');
   const [activeTab, setActiveTab] = useState('enquiries');
   const [toast, setToast] = useState(null);
+
+  // Authorized accounts state (admin-only)
+  const [accounts, setAccounts] = useState([]);
+  const [newAccountForm, setNewAccountForm] = useState({
+    email: '',
+    password: '',
+    role: 'admin'
+  });
 
   // Enquiries state
   const [enquiries, setEnquiries] = useState([]);
@@ -131,51 +141,77 @@ export default function AdminDashboardPage() {
     setTimeout(() => setToast(null), 3800);
   };
 
-  const authFetch = useCallback(
-    async (url, options = {}) => {
-      const headers = {
-        'Content-Type': 'application/json',
-        ...(options.headers || {}),
-        Authorization: `Bearer ${token}`
-      };
-      const res = await fetch(url, { ...options, headers });
-      if (res.status === 401) {
-        localStorage.removeItem(TOKEN_KEY);
-        setToken('');
+  const authFetch = useCallback(async (url, options = {}) => {
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    };
+    const res = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'same-origin'
+    });
+    if (res.status === 401 || res.status === 403) {
+      if (url === '/api/admin/verify' || res.status === 401) {
         setAuthVerified(false);
+        setCurrentAdmin(null);
       }
-      return res;
-    },
-    [token]
-  );
+    }
+    return res;
+  }, []);
 
   const loadEnquiries = useCallback(async () => {
-    if (!token) return;
     try {
       const res = await authFetch('/api/admin/enquiries');
       if (res.ok) {
         const data = await res.json();
         setEnquiries(data.enquiries || []);
       }
-    } catch (err) {
-      console.error('Failed to load enquiries:', err);
+    } catch {
+      // ignore network error here
     }
-  }, [token, authFetch]);
+  }, [authFetch]);
+
+  const loadAccounts = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/admin/users');
+      if (res.ok) {
+        const data = await res.json();
+        setAccounts(data.users || []);
+        setEmailAllowlistEnabled(Boolean(data.emailAllowlistEnabled));
+      }
+    } catch {
+      // ignore
+    }
+  }, [authFetch]);
 
   useEffect(() => {
-    if (!token) {
-      setAuthVerified(false);
-      return;
-    }
+    let active = true;
     authFetch('/api/admin/verify')
-      .then(res => {
+      .then(async res => {
+        if (!active) return;
         if (res.ok) {
+          const data = await res.json();
           setAuthVerified(true);
+          setCurrentAdmin(data.displayName || 'Authorized Admin');
+          setEmailAllowlistEnabled(Boolean(data.emailAllowlistEnabled));
           loadEnquiries();
+          loadAccounts();
+        } else {
+          setAuthVerified(false);
+          setCurrentAdmin(null);
         }
       })
-      .catch(() => setAuthVerified(false));
-  }, [token, authFetch, loadEnquiries]);
+      .catch(() => {
+        if (active) setAuthVerified(false);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [authFetch, loadEnquiries, loadAccounts]);
 
   const handleLogin = async e => {
     e.preventDefault();
@@ -184,25 +220,96 @@ export default function AdminDashboardPage() {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(loginForm)
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          email: loginForm.email.trim(),
+          password: loginForm.password
+        })
       });
       const data = await res.json();
       if (!res.ok) {
-        setLoginError(data.error || 'Invalid credentials');
+        setLoginError(data.error || 'Invalid credentials or unauthorized account.');
       } else {
-        localStorage.setItem(TOKEN_KEY, data.token);
-        setToken(data.token);
+        setLoginForm({ email: '', password: '' });
         setAuthVerified(true);
+        setCurrentAdmin(data.displayName || 'Authorized Admin');
+        await loadEnquiries();
+        await loadAccounts();
       }
     } catch {
       setLoginError('Could not connect to server.');
     }
   };
 
-  const handleLogout = () => {
-    localStorage.removeItem(TOKEN_KEY);
-    setToken('');
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+    } catch {
+      // always clear local state
+    }
     setAuthVerified(false);
+    setCurrentAdmin(null);
+    setEnquiries([]);
+    setAccounts([]);
+    setLoginForm({ email: '', password: '' });
+  };
+
+  const handleAddAccount = async e => {
+    e.preventDefault();
+    const res = await authFetch('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(newAccountForm)
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setAccounts(data.users || []);
+      setNewAccountForm({ email: '', password: '', role: 'admin' });
+      showNotice('Account added securely!');
+    } else {
+      showNotice(data.error || 'Could not add account.', 'error');
+    }
+  };
+
+  const handleToggleAccountActive = async account => {
+    const res = await authFetch(`/api/admin/users/${account.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ is_active: !account.is_active })
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setAccounts(data.users || []);
+      showNotice(`Account ${!account.is_active ? 'activated' : 'deactivated'}.`);
+    } else {
+      showNotice(data.error || 'Could not update account.', 'error');
+    }
+  };
+
+  const handleChangeAccountRole = async (account, role) => {
+    const res = await authFetch(`/api/admin/users/${account.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ role })
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setAccounts(data.users || []);
+      showNotice(`Role updated to ${role}.`);
+    } else {
+      showNotice(data.error || 'Could not update role.', 'error');
+    }
+  };
+
+  const handleDeleteAccount = async account => {
+    const res = await authFetch(`/api/admin/users/${account.id}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (res.ok) {
+      setAccounts(data.users || []);
+      showNotice('Account removed.');
+    } else {
+      showNotice(data.error || 'Could not remove account.', 'error');
+    }
   };
 
   // ================= HANDLERS FOR ADMIN ACTIONS =================
@@ -455,7 +562,15 @@ export default function AdminDashboardPage() {
     }
   };
 
-  // ================= LOGIN VIEW =================
+  // ================= AUTH CHECK / LOGIN VIEW =================
+  if (authChecking) {
+    return (
+      <div className="min-h-[82vh] flex items-center justify-center px-4 py-12 bg-[#F9F5EB]">
+        <div className="text-sm font-semibold text-[#09090B]/70">Verifying administrator access...</div>
+      </div>
+    );
+  }
+
   if (!authVerified) {
     return (
       <div className="min-h-[82vh] flex items-center justify-center px-4 py-12 bg-[#F9F5EB]">
@@ -465,10 +580,10 @@ export default function AdminDashboardPage() {
               <ShieldCheck className="w-8 h-8" />
             </div>
             <h1 className="font-serif-display text-2xl font-bold">
-              Vedanta Institute Admin Portal
+              Restricted Admin Access
             </h1>
             <p className="text-xs text-white/80 mt-1">
-              Sign in to manage courses, fee structures, faculty, gallery & student enquiries
+              Sign in with an authorized administrator account only.
             </p>
           </div>
 
@@ -482,27 +597,30 @@ export default function AdminDashboardPage() {
 
             <div>
               <label className="block text-xs font-bold text-[#09090B] mb-1">
-                Administrator Username
+                Authorized Admin Email or Username
               </label>
               <input
                 type="text"
                 required
-                value={loginForm.username}
-                onChange={e => setLoginForm({ ...loginForm, username: e.target.value })}
+                autoComplete="username"
+                value={loginForm.email}
+                onChange={e => setLoginForm({ ...loginForm, email: e.target.value })}
+                placeholder="Enter authorized admin email"
                 className="w-full px-4 py-3 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm focus:bg-white focus:outline-none focus:border-[#8C702B]"
               />
             </div>
 
             <div>
               <label className="block text-xs font-bold text-[#09090B] mb-1">
-                Administrator Password
+                Password
               </label>
               <input
                 type="password"
                 required
+                autoComplete="current-password"
                 value={loginForm.password}
                 onChange={e => setLoginForm({ ...loginForm, password: e.target.value })}
-                placeholder="Enter admin password"
+                placeholder="Enter password"
                 className="w-full px-4 py-3 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm focus:bg-white focus:outline-none focus:border-[#8C702B]"
               />
             </div>
@@ -512,23 +630,12 @@ export default function AdminDashboardPage() {
               className="w-full py-3.5 rounded-xl bg-[#09090B] hover:bg-[#8C702B] text-[#D6B66B] font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <Lock className="w-4 h-4" />
-              Sign In to Admin Dashboard
+              Sign In
             </button>
 
-            <div className="p-3.5 rounded-xl bg-[#F9F5EB] border border-[#09090B]/10 text-xs text-[#09090B]/75 space-y-1">
-              <p className="font-bold text-[#09090B]">Default Owner Credentials:</p>
-              <p>
-                Username: <code className="font-mono-num font-bold text-[#8C702B]">admin</code> | Password:{' '}
-                <code className="font-mono-num font-bold text-[#8C702B]">vedanta@2026</code>
-              </p>
-              <button
-                type="button"
-                onClick={() => setLoginForm({ username: 'admin', password: 'vedanta@2026' })}
-                className="text-[#8C702B] font-bold underline mt-1 cursor-pointer"
-              >
-                Click to Auto-Fill Credentials
-              </button>
-            </div>
+            <p className="text-[11px] text-center text-[#09090B]/60 pt-1">
+              Public registration is disabled. Access is restricted to owner-authorized administrator accounts.
+            </p>
           </form>
         </div>
       </div>
@@ -543,6 +650,7 @@ export default function AdminDashboardPage() {
     { id: 'faculty', label: `Faculty (${faculty.length})`, icon: Users },
     { id: 'gallery', label: `Gallery (${gallery.length})`, icon: Camera },
     { id: 'testimonials', label: `Testimonials (${testimonials.length})`, icon: MessageSquareQuote },
+    { id: 'access', label: `Access Control (${accounts.length})`, icon: ShieldCheck },
     { id: 'settings', label: 'Contact & Announcements', icon: Settings }
   ];
 
@@ -1478,6 +1586,156 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
+        {/* ================= ACCESS CONTROL TAB (ADMIN ONLY) ================= */}
+        {activeTab === 'access' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <form
+              onSubmit={handleAddAccount}
+              className="lg:col-span-4 bg-white rounded-3xl p-6 shadow-sm border border-[#09090B]/10 h-fit space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-[#8C702B]" />
+                <h2 className="font-serif-display text-xl font-bold text-[#09090B]">
+                  Authorize Account
+                </h2>
+              </div>
+              <p className="text-xs text-[#09090B]/70">
+                Public registration is disabled. Only accounts authorized here or via the owner CLI can sign in.
+              </p>
+              <div>
+                <label className="block text-xs font-bold text-[#09090B] mb-1">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={newAccountForm.email}
+                  onChange={e => setNewAccountForm({ ...newAccountForm, email: e.target.value })}
+                  placeholder="authorized@example.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-[#09090B] mb-1">
+                  Initial Password (min 10 chars)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={newAccountForm.password}
+                  onChange={e => setNewAccountForm({ ...newAccountForm, password: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-[#09090B] mb-1">
+                  Role
+                </label>
+                <select
+                  value={newAccountForm.role}
+                  onChange={e => setNewAccountForm({ ...newAccountForm, role: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm font-semibold"
+                >
+                  <option value="admin">Admin (Full Dashboard Access)</option>
+                  <option value="user">Public User (No Admin Access)</option>
+                </select>
+              </div>
+              <button
+                type="submit"
+                className="w-full py-3 rounded-xl bg-[#09090B] text-[#D6B66B] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Add Authorized Account
+              </button>
+            </form>
+
+            <div className="lg:col-span-8 bg-white rounded-3xl p-6 shadow-sm border border-[#09090B]/10 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#09090B]/10 pb-3">
+                <div>
+                  <h2 className="font-serif-display text-2xl font-bold text-[#09090B]">
+                    Authorized Accounts & Roles
+                  </h2>
+                  <p className="text-xs text-[#09090B]/70">
+                    Signed in as: <strong>{currentAdmin}</strong> · Email allowlist env check:{' '}
+                    <strong>{emailAllowlistEnabled ? 'ENABLED' : 'Not configured yet (set AUTHORIZED_ADMIN_EMAILS)'}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadAccounts}
+                  className="px-3.5 py-2 rounded-xl bg-[#F9F5EB] text-xs font-bold cursor-pointer"
+                >
+                  Refresh
+                </button>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#09090B]/10 text-[#09090B]/70 uppercase">
+                      <th className="py-2 pr-3">Account</th>
+                      <th className="py-2 pr-3">Role</th>
+                      <th className="py-2 pr-3">Status</th>
+                      <th className="py-2 pr-3">Last Login</th>
+                      <th className="py-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#09090B]/10">
+                    {accounts.map(acc => (
+                      <tr key={acc.id}>
+                        <td className="py-3 pr-3 font-semibold text-[#09090B]">
+                          {acc.email || acc.username}
+                        </td>
+                        <td className="py-3 pr-3">
+                          <select
+                            value={acc.role}
+                            onChange={e => handleChangeAccountRole(acc, e.target.value)}
+                            className="px-2 py-1 rounded-lg bg-[#F9F5EB] border border-[#09090B]/15 font-bold"
+                          >
+                            <option value="admin">admin</option>
+                            <option value="user">user</option>
+                          </select>
+                        </td>
+                        <td className="py-3 pr-3">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold ${
+                              acc.is_active
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-red-50 text-red-700'
+                            }`}
+                          >
+                            {acc.is_active ? 'Active' : 'Disabled'}
+                          </span>
+                        </td>
+                        <td className="py-3 pr-3 text-[#09090B]/70">
+                          {acc.last_login_at || 'Never'}
+                        </td>
+                        <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleAccountActive(acc)}
+                            className="px-2.5 py-1 rounded-lg bg-[#F9F5EB] hover:bg-[#09090B] hover:text-white font-bold cursor-pointer"
+                          >
+                            {acc.is_active ? 'Disable' : 'Enable'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteAccount(acc)}
+                            className="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-600 hover:text-white text-red-700 font-bold cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* ================= TAB 7: INSTITUTE SETTINGS & CONTACT INFO ================= */}
         {activeTab === 'settings' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -1669,11 +1927,12 @@ export default function AdminDashboardPage() {
               </div>
               <div>
                 <label className="block text-xs font-bold text-[#09090B] mb-1">
-                  New Password (min 6 chars)
+                  New Password (min 10 chars)
                 </label>
                 <input
                   type="password"
                   required
+                  minLength={10}
                   value={passwordForm.newPassword}
                   onChange={e =>
                     setPasswordForm({ ...passwordForm, newPassword: e.target.value })

@@ -1,53 +1,209 @@
 const express = require('express');
-const cors = require('cors');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
-const { db, hashPassword } = require('./db');
+const {
+  db,
+  hashPassword,
+  verifyPassword,
+  normalizeEmail,
+  getAuthorizedAdminEmails,
+  isEmailAuthorized,
+  hashSessionToken
+} = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 3005;
-const JWT_SECRET = process.env.JWT_SECRET || 'vedanta_institute_secret_key_2026_udhampur';
+const SESSION_COOKIE_NAME = 'vedanta_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+const LOGIN_WINDOW_MS = 1000 * 60 * 15; // 15 minutes
+const LOGIN_MAX_ATTEMPTS = 10;
+
+// Behind Render / reverse proxy
+app.set('trust proxy', 1);
 
 const uploadsDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-app.use(cors());
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 app.use(express.json({ limit: '15mb' }));
 app.use('/uploads', express.static(uploadsDir));
 
-// Simple signed token generator & verifier using built-in node:crypto HMAC-SHA256
-function createToken(payload) {
-  const data = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 1000 * 60 * 60 * 24 * 7 })).toString('base64url');
-  const signature = crypto.createHmac('sha256', JWT_SECRET).update(data).digest('base64url');
-  return `${data}.${signature}`;
+// Prevent caching of all admin API responses
+app.use('/api/admin', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+
+// Simple cookie parser (zero external dependency)
+function parseCookies(cookieHeader) {
+  const cookies = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      cookies[key] = decodeURIComponent(val);
+    }
+  }
+  return cookies;
 }
 
-function verifyToken(token) {
-  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
-  const [data, signature] = token.split('.');
-  const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(data).digest('base64url');
-  if (signature !== expectedSig) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
-    if (parsed.exp && Date.now() > parsed.exp) return null;
-    return parsed;
-  } catch {
-    return null;
+function isSecureRequest(req) {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https'
+  );
+}
+
+function setSessionCookie(req, res, token) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure');
   }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req, res) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0'
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractSessionToken(req) {
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return cookies[SESSION_COOKIE_NAME];
+  }
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  return null;
+}
+
+function createServerSession(user, req) {
+  // Opportunistically clean up expired sessions
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashSessionToken(token);
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const ipAddress = String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
+  const userAgent = String(req.headers['user-agent'] || '').slice(0, 255);
+
+  db.prepare(`
+    INSERT INTO sessions (user_id, token_hash, role, ip_address, user_agent, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(user.id, tokenHash, user.role, ipAddress, userAgent, expiresAt);
+
+  return { token, expiresAt };
+}
+
+function getAuthenticatedSession(req) {
+  const token = extractSessionToken(req);
+  if (!token) return null;
+  const tokenHash = hashSessionToken(token);
+  const row = db.prepare(`
+    SELECT
+      s.id AS session_id,
+      s.token_hash,
+      s.expires_at,
+      s.revoked_at,
+      u.id AS user_id,
+      u.username,
+      u.email,
+      u.role,
+      u.is_active
+    FROM sessions s
+    JOIN admin_users u ON u.id = s.user_id
+    WHERE s.token_hash = ?
+  `).get(tokenHash);
+
+  if (!row) return null;
+  if (row.revoked_at || row.expires_at <= Date.now()) return null;
+  if (!row.is_active) return null;
+  return row;
 }
 
 function requireAdmin(req, res, next) {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  const decoded = verifyToken(token);
-  if (!decoded) {
-    return res.status(401).json({ error: 'Unauthorized. Please log in as Administrator.' });
+  const session = getAuthenticatedSession(req);
+  if (!session) {
+    return res.status(401).json({ error: 'Unauthorized. Please sign in with an authorized administrator account.' });
   }
-  req.admin = decoded;
+  if (session.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden. Administrator privileges are required.' });
+  }
+  if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(session.email)) {
+    return res.status(403).json({ error: 'Forbidden. This account is not authorized for administrator access.' });
+  }
+  req.admin = {
+    id: session.user_id,
+    username: session.username,
+    email: session.email || '',
+    role: session.role,
+    sessionId: session.session_id,
+    tokenHash: session.token_hash
+  };
   next();
+}
+
+// In-memory login rate limiter (per IP)
+const loginAttempts = new Map();
+
+function checkLoginRateLimit(key) {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || now - entry.windowStart > LOGIN_WINDOW_MS) {
+    return { allowed: true };
+  }
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) {
+    const retryAfterSec = Math.ceil((LOGIN_WINDOW_MS - (now - entry.windowStart)) / 1000);
+    return { allowed: false, retryAfterSec };
+  }
+  return { allowed: true };
+}
+
+function recordLoginFailure(key) {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || now - entry.windowStart > LOGIN_WINDOW_MS) {
+    loginAttempts.set(key, { count: 1, windowStart: now });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailures(key) {
+  loginAttempts.delete(key);
 }
 
 // Helper to save base64 image to /uploads if provided
@@ -167,46 +323,240 @@ app.post('/api/enquiries', (req, res) => {
   }
 });
 
-// ================= ADMIN AUTH ROUTES =================
+// ================= ADMIN AUTH & RBAC ROUTES =================
 
 app.post('/api/admin/login', (req, res) => {
   try {
-    const { username, password } = req.body || {};
-    if (!username || !password) {
-      return res.status(400).json({ error: 'Username and password are required.' });
+    const rateKey = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const rateCheck = checkLoginRateLimit(rateKey);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many failed sign-in attempts. Please wait a few minutes and try again.'
+      });
     }
-    const user = db.prepare('SELECT * FROM admin_users WHERE username = ?').get(String(username).trim());
-    if (!user || user.password_hash !== hashPassword(String(password))) {
-      return res.status(401).json({ error: 'Invalid administrator username or password.' });
+
+    const { email, identifier, username, password } = req.body || {};
+    const rawId = String(email || identifier || username || '').trim();
+    if (!rawId || !password) {
+      return res.status(400).json({ error: 'Authorized email (or username) and password are required.' });
     }
-    const token = createToken({ id: user.id, username: user.username });
-    res.json({ token, username: user.username });
+
+    const normalizedId = normalizeEmail(rawId);
+    const user = db.prepare(`
+      SELECT id, username, email, role, is_active, password_hash
+      FROM admin_users
+      WHERE LOWER(email) = ? OR LOWER(username) = ?
+      LIMIT 1
+    `).get(normalizedId, normalizedId);
+
+    const invalidResponse = () => {
+      recordLoginFailure(rateKey);
+      return res.status(401).json({ error: 'Invalid credentials or unauthorized account.' });
+    };
+
+    if (!user || !user.is_active) {
+      return invalidResponse();
+    }
+
+    if (!verifyPassword(String(password), user.password_hash)) {
+      return invalidResponse();
+    }
+
+    // Strict RBAC: only accounts with role 'admin' can access the admin panel
+    if (user.role !== 'admin') {
+      recordLoginFailure(rateKey);
+      return res.status(403).json({ error: 'Access denied. Administrator privileges are required.' });
+    }
+
+    // Optional strict allowlist enforced via AUTHORIZED_ADMIN_EMAILS environment variable
+    if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(user.email)) {
+      recordLoginFailure(rateKey);
+      return res.status(403).json({ error: 'Access denied. This email is not authorized for admin access.' });
+    }
+
+    clearLoginFailures(rateKey);
+    const { token } = createServerSession(user, req);
+    setSessionCookie(req, res, token);
+
+    db.prepare('UPDATE admin_users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').run(user.id);
+
+    res.json({
+      authenticated: true,
+      role: 'admin',
+      displayName: user.email || user.username
+    });
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ error: 'Authentication failed' });
+    res.status(500).json({ error: 'Authentication failed.' });
+  }
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  try {
+    const token = extractSessionToken(req);
+    if (token) {
+      const tokenHash = hashSessionToken(token);
+      db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_hash = ?').run(tokenHash);
+    }
+    clearSessionCookie(req, res);
+    res.json({ success: true, message: 'Signed out securely.' });
+  } catch {
+    clearSessionCookie(req, res);
+    res.json({ success: true });
   }
 });
 
 app.get('/api/admin/verify', requireAdmin, (req, res) => {
-  res.json({ valid: true, admin: req.admin });
+  res.json({
+    valid: true,
+    role: req.admin.role,
+    displayName: req.admin.email || req.admin.username,
+    emailAllowlistEnabled: getAuthorizedAdminEmails().length > 0
+  });
 });
 
 app.put('/api/admin/password', requireAdmin, (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
-    if (!newPassword || String(newPassword).length < 6) {
-      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    if (!newPassword || String(newPassword).length < 10) {
+      return res.status(400).json({ error: 'New password must be at least 10 characters long.' });
     }
-    const user = db.prepare('SELECT * FROM admin_users WHERE id = ?').get(req.admin.id);
-    if (!user || user.password_hash !== hashPassword(String(currentPassword || ''))) {
+    const user = db.prepare('SELECT id, password_hash FROM admin_users WHERE id = ?').get(req.admin.id);
+    if (!user || !verifyPassword(String(currentPassword || ''), user.password_hash)) {
       return res.status(400).json({ error: 'Current password is incorrect.' });
     }
     db.prepare('UPDATE admin_users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
       .run(hashPassword(String(newPassword)), req.admin.id);
-    res.json({ success: true, message: 'Admin password updated successfully.' });
-  } catch (err) {
+
+    // Revoke all other active sessions for this user after password change
+    db.prepare(`
+      UPDATE sessions
+      SET revoked_at = CURRENT_TIMESTAMP
+      WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL
+    `).run(req.admin.id, req.admin.tokenHash);
+
+    res.json({ success: true, message: 'Admin password updated and other sessions signed out.' });
+  } catch {
     res.status(500).json({ error: 'Failed to update password.' });
   }
+});
+
+// ================= OWNER-ONLY USER / ROLE MANAGEMENT =================
+
+function listAuthorizedUsers() {
+  return db.prepare(`
+    SELECT id, username, email, role, is_active, created_at, last_login_at, updated_at
+    FROM admin_users
+    ORDER BY id ASC
+  `).all().map(u => ({
+    ...u,
+    is_active: Boolean(u.is_active)
+  }));
+}
+
+app.get('/api/admin/users', requireAdmin, (req, res) => {
+  try {
+    res.json({
+      users: listAuthorizedUsers(),
+      emailAllowlistEnabled: getAuthorizedAdminEmails().length > 0
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to load authorized accounts.' });
+  }
+});
+
+app.post('/api/admin/users', requireAdmin, (req, res) => {
+  try {
+    const { email, password, role = 'user' } = req.body || {};
+    const normalizedEmail = normalizeEmail(email);
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+    if (!password || String(password).length < 10) {
+      return res.status(400).json({ error: 'Password must be at least 10 characters long.' });
+    }
+    const assignedRole = role === 'admin' ? 'admin' : 'user';
+    if (assignedRole === 'admin' && getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(normalizedEmail)) {
+      return res.status(403).json({
+        error: 'This email is not in AUTHORIZED_ADMIN_EMAILS. Add it on your server environment first.'
+      });
+    }
+
+    const existing = db.prepare(`
+      SELECT id FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ?
+    `).get(normalizedEmail, normalizedEmail);
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+
+    db.prepare(`
+      INSERT INTO admin_users (username, email, role, is_active, password_hash)
+      VALUES (?, ?, ?, 1, ?)
+    `).run(normalizedEmail, normalizedEmail, assignedRole, hashPassword(String(password)));
+
+    res.status(201).json({ success: true, users: listAuthorizedUsers() });
+  } catch {
+    res.status(500).json({ error: 'Failed to create account.' });
+  }
+});
+
+app.put('/api/admin/users/:id', requireAdmin, (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const target = db.prepare('SELECT id, email, role, is_active FROM admin_users WHERE id = ?').get(id);
+    if (!target) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+
+    const nextRole = req.body?.role ? (req.body.role === 'admin' ? 'admin' : 'user') : target.role;
+    const nextActive = typeof req.body?.is_active === 'boolean' ? (req.body.is_active ? 1 : 0) : target.is_active;
+
+    if (id === req.admin.id && (nextRole !== 'admin' || !nextActive)) {
+      return res.status(400).json({ error: 'You cannot deactivate or demote your own currently signed-in admin account.' });
+    }
+
+    if (nextRole === 'admin' && getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(target.email)) {
+      return res.status(403).json({
+        error: 'This email is not in AUTHORIZED_ADMIN_EMAILS.'
+      });
+    }
+
+    db.prepare(`
+      UPDATE admin_users
+      SET role = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(nextRole, nextActive, id);
+
+    // Revoke all sessions immediately if deactivated or demoted from admin
+    if (!nextActive || nextRole !== 'admin') {
+      db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL').run(id);
+    }
+
+    res.json({ success: true, users: listAuthorizedUsers() });
+  } catch {
+    res.status(500).json({ error: 'Failed to update account.' });
+  }
+});
+
+app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (id === req.admin.id) {
+      return res.status(400).json({ error: 'You cannot delete your own currently signed-in admin account.' });
+    }
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    db.prepare('DELETE FROM admin_users WHERE id = ?').run(id);
+    res.json({ success: true, users: listAuthorizedUsers() });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete account.' });
+  }
+});
+
+// Explicitly block unauthenticated access to unknown /api/admin/* endpoints
+app.use('/api/admin', (req, res, next) => {
+  if (req.path === '/login' || req.path === '/logout') return next();
+  requireAdmin(req, res, next);
 });
 
 // ================= ADMIN SETTINGS ROUTES =================
@@ -664,6 +1014,11 @@ app.delete('/api/admin/enquiries/:id', requireAdmin, (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete enquiry' });
   }
+});
+
+// Return JSON 404 for unknown API routes (never serve HTML)
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 // ================= FRONTEND SERVING (VITE / STATIC) =================

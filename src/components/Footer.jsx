@@ -206,13 +206,6 @@ export default function Footer() {
             <Link to="/admissions" className="hover:text-[#D6B66B] transition-colors">
               Admission Enquiry
             </Link>
-            <Link
-              to="/admin"
-              className="inline-flex items-center gap-1 text-[#D6B66B] hover:underline font-medium"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Admin Portal
-            </Link>
           </div>
         </div>
       </div>
