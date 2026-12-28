@@ -208,6 +208,9 @@ export default function Footer() {
             </Link>
           </div>
         </div>
+        <div className="pt-4 mt-4 border-t border-white/10 text-center text-xs text-white/55">
+          <p className="font-semibold text-white/80">Designed &amp; Developed by Rachit Seth</p>
+        </div>
       </div>
     </footer>
   );
