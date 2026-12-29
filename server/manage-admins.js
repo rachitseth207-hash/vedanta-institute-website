@@ -13,7 +13,7 @@
  * Public registration is intentionally disabled on the website.
  */
 
-const { db, hashPassword, normalizeEmail } = require('./db');
+const { db, hashPassword, normalizeEmail, createAdminInviteToken } = require('./db');
 
 const [, , command, arg1, arg2] = process.argv;
 
@@ -126,6 +126,22 @@ switch (command) {
     break;
   }
 
+  case 'invite': {
+    const account = findAccount(arg1);
+    if (!account) {
+      console.error('Error: Account not found. Add it first or include it in AUTHORIZED_ADMIN_EMAILS.');
+      process.exit(1);
+    }
+    if (!account.is_active || account.role !== 'admin') {
+      console.error('Error: Setup links can only be generated for active admin accounts.');
+      process.exit(1);
+    }
+    const { token, expiresAt } = createAdminInviteToken(account.id, 72);
+    console.log(`One-time setup link for ${account.email || account.username} (valid until ${new Date(expiresAt).toISOString()}):`);
+    console.log(`/admin?setup=${token}`);
+    break;
+  }
+
   default:
     console.log(`Usage:
   node server/manage-admins.js list
@@ -133,6 +149,7 @@ switch (command) {
   node server/manage-admins.js add-user <email> <password>
   node server/manage-admins.js set-role <email-or-username> <admin|user>
   node server/manage-admins.js set-active <email-or-username> <true|false>
-  node server/manage-admins.js set-password <email-or-username> <newPassword>`);
+  node server/manage-admins.js set-password <email-or-username> <newPassword>
+  node server/manage-admins.js invite <email>`);
     process.exit(1);
 }

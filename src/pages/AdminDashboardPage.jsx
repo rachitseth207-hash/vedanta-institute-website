@@ -63,6 +63,24 @@ export default function AdminDashboardPage() {
     password: '',
     role: 'admin'
   });
+  const [generatedInvite, setGeneratedInvite] = useState(null);
+
+  // One-time client password setup state (/admin?setup=<token>)
+  const [setupToken, setSetupToken] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('setup') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [setupState, setSetupState] = useState({
+    checking: false,
+    valid: false,
+    email: '',
+    error: '',
+    password: '',
+    confirmPassword: ''
+  });
 
   // Enquiries state
   const [enquiries, setEnquiries] = useState([]);
@@ -257,6 +275,83 @@ export default function AdminDashboardPage() {
     setLoginForm({ email: '', password: '' });
   };
 
+  useEffect(() => {
+    if (!setupToken) return;
+    let active = true;
+    setSetupState(prev => ({ ...prev, checking: true, error: '' }));
+    fetch(`/api/admin/invite/verify?token=${encodeURIComponent(setupToken)}`, {
+      credentials: 'same-origin'
+    })
+      .then(async res => {
+        const data = await res.json();
+        if (!active) return;
+        if (res.ok && data.valid) {
+          setSetupState(prev => ({
+            ...prev,
+            checking: false,
+            valid: true,
+            email: data.email || ''
+          }));
+        } else {
+          setSetupState(prev => ({
+            ...prev,
+            checking: false,
+            valid: false,
+            error: data.error || 'This setup link is invalid or has expired.'
+          }));
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setSetupState(prev => ({
+            ...prev,
+            checking: false,
+            valid: false,
+            error: 'Could not verify setup link.'
+          }));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [setupToken]);
+
+  const handleCompleteSetup = async e => {
+    e.preventDefault();
+    if (setupState.password.length < 10) {
+      setSetupState(prev => ({ ...prev, error: 'Password must be at least 10 characters long.' }));
+      return;
+    }
+    if (setupState.password !== setupState.confirmPassword) {
+      setSetupState(prev => ({ ...prev, error: 'Passwords do not match.' }));
+      return;
+    }
+    setSetupState(prev => ({ ...prev, error: '' }));
+    try {
+      const res = await fetch('/api/admin/invite/set-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ token: setupToken, password: setupState.password })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSetupState(prev => ({ ...prev, error: data.error || 'Could not save password.' }));
+        return;
+      }
+      // Clear ?setup= token from browser URL bar
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setSetupToken('');
+      setAuthVerified(true);
+      setCurrentAdmin(data.displayName || setupState.email);
+      showNotice('Password set! You are now signed in as Admin.');
+      await loadEnquiries();
+      await loadAccounts();
+    } catch {
+      setSetupState(prev => ({ ...prev, error: 'Could not connect to server.' }));
+    }
+  };
+
   const handleAddAccount = async e => {
     e.preventDefault();
     const res = await authFetch('/api/admin/users', {
@@ -267,9 +362,28 @@ export default function AdminDashboardPage() {
     if (res.ok) {
       setAccounts(data.users || []);
       setNewAccountForm({ email: '', password: '', role: 'admin' });
-      showNotice('Account added securely!');
+      if (data.invite) {
+        setGeneratedInvite(data.invite);
+        showNotice('Admin account created! Copy the one-time setup link for your client.');
+      } else {
+        setGeneratedInvite(null);
+        showNotice('Account added securely!');
+      }
     } else {
       showNotice(data.error || 'Could not add account.', 'error');
+    }
+  };
+
+  const handleGenerateInvite = async account => {
+    const res = await authFetch(`/api/admin/users/${account.id}/invite`, {
+      method: 'POST'
+    });
+    const data = await res.json();
+    if (res.ok && data.invite) {
+      setGeneratedInvite(data.invite);
+      showNotice(`One-time setup link generated for ${data.invite.email}`);
+    } else {
+      showNotice(data.error || 'Could not generate setup link.', 'error');
     }
   };
 
@@ -561,6 +675,103 @@ export default function AdminDashboardPage() {
       showNotice(data.error || 'Could not update password.', 'error');
     }
   };
+
+  // ================= ONE-TIME CLIENT PASSWORD SETUP VIEW =================
+  if (setupToken) {
+    return (
+      <div className="min-h-[82vh] flex items-center justify-center px-4 py-12 bg-[#F9F5EB]">
+        <div className="max-w-md w-full bg-white rounded-3xl shadow-2xl border border-[#09090B]/10 overflow-hidden">
+          <div className="hero-mesh text-white p-7 text-center border-b-4 border-[#D6B66B]">
+            <div className="w-14 h-14 rounded-2xl bg-[#D6B66B] text-[#09090B] mx-auto flex items-center justify-center mb-3 shadow-md">
+              <KeyRound className="w-8 h-8" />
+            </div>
+            <h1 className="font-serif-display text-2xl font-bold">
+              Set Your Admin Password
+            </h1>
+            <p className="text-xs text-white/80 mt-1">
+              One-time secure setup link for your authorized administrator account
+            </p>
+          </div>
+
+          <div className="p-7 space-y-4">
+            {setupState.checking ? (
+              <p className="text-sm text-center text-[#09090B]/70">Verifying setup link...</p>
+            ) : !setupState.valid ? (
+              <div className="space-y-4 text-center">
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{setupState.error || 'This setup link is invalid or has expired.'}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.history.replaceState({}, document.title, window.location.pathname);
+                    setSetupToken('');
+                  }}
+                  className="text-xs font-bold text-[#8C702B] underline cursor-pointer"
+                >
+                  Go to Admin Sign In
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleCompleteSetup} className="space-y-4">
+                {setupState.error && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{setupState.error}</span>
+                  </div>
+                )}
+
+                <div className="p-3 rounded-xl bg-[#F9F5EB] border border-[#09090B]/10 text-xs">
+                  Setting password for: <strong className="text-[#09090B]">{setupState.email}</strong>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-[#09090B] mb-1">
+                    New Password (min 10 characters)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    autoComplete="new-password"
+                    value={setupState.password}
+                    onChange={e => setSetupState(prev => ({ ...prev, password: e.target.value }))}
+                    placeholder="Choose a strong password"
+                    className="w-full px-4 py-3 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm focus:bg-white focus:outline-none focus:border-[#8C702B]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-[#09090B] mb-1">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    autoComplete="new-password"
+                    value={setupState.confirmPassword}
+                    onChange={e => setSetupState(prev => ({ ...prev, confirmPassword: e.target.value }))}
+                    placeholder="Re-enter your password"
+                    className="w-full px-4 py-3 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm focus:bg-white focus:outline-none focus:border-[#8C702B]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full py-3.5 rounded-xl bg-[#09090B] hover:bg-[#8C702B] text-[#D6B66B] font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Lock className="w-4 h-4" />
+                  Save Password &amp; Sign In
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // ================= AUTH CHECK / LOGIN VIEW =================
   if (authChecking) {
@@ -1617,14 +1828,14 @@ export default function AdminDashboardPage() {
               </div>
               <div>
                 <label className="block text-xs font-bold text-[#09090B] mb-1">
-                  Initial Password (min 10 chars)
+                  Password (optional — leave blank for Setup Link)
                 </label>
                 <input
                   type="password"
-                  required
                   minLength={10}
                   value={newAccountForm.password}
                   onChange={e => setNewAccountForm({ ...newAccountForm, password: e.target.value })}
+                  placeholder="Leave blank to let client set own password"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5EB] border border-[#09090B]/15 text-sm"
                 />
               </div>
@@ -1670,6 +1881,44 @@ export default function AdminDashboardPage() {
                 </button>
               </div>
 
+              {generatedInvite && (
+                <div className="p-4 rounded-2xl bg-[#F9F5EB] border border-[#D6B66B] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-[#09090B]">
+                      One-Time Password Setup Link for <span>{generatedInvite.email}</span> (valid 72 hrs)
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setGeneratedInvite(null)}
+                      className="text-[11px] font-bold text-[#09090B]/60 hover:text-[#09090B] cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={generatedInvite.setupUrl}
+                      className="flex-1 px-3 py-2 rounded-lg bg-white border border-[#09090B]/15 text-xs font-mono-num"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(generatedInvite.setupUrl);
+                        showNotice('Setup link copied! Share privately with your client.');
+                      }}
+                      className="px-4 py-2 rounded-lg bg-[#09090B] text-[#D6B66B] text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      Copy Link
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[#09090B]/65">
+                    Send this link privately to your client. It works once and lets them choose their own password without sharing it with you.
+                  </p>
+                </div>
+              )}
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
@@ -1677,6 +1926,7 @@ export default function AdminDashboardPage() {
                       <th className="py-2 pr-3">Account</th>
                       <th className="py-2 pr-3">Role</th>
                       <th className="py-2 pr-3">Status</th>
+                      <th className="py-2 pr-3">Password</th>
                       <th className="py-2 pr-3">Last Login</th>
                       <th className="py-2 text-right">Actions</th>
                     </tr>
@@ -1708,10 +1958,30 @@ export default function AdminDashboardPage() {
                             {acc.is_active ? 'Active' : 'Disabled'}
                           </span>
                         </td>
+                        <td className="py-3 pr-3">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold ${
+                              acc.password_set
+                                ? 'bg-zinc-100 text-zinc-700'
+                                : 'bg-amber-50 text-amber-800'
+                            }`}
+                          >
+                            {acc.password_set ? 'Set' : 'Pending Setup'}
+                          </span>
+                        </td>
                         <td className="py-3 pr-3 text-[#09090B]/70">
                           {acc.last_login_at || 'Never'}
                         </td>
                         <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                          {acc.is_active && acc.role === 'admin' && (
+                            <button
+                              type="button"
+                              onClick={() => handleGenerateInvite(acc)}
+                              className="px-2.5 py-1 rounded-lg bg-[#F9F5EB] hover:bg-[#D6B66B] text-[#09090B] font-bold cursor-pointer"
+                            >
+                              Setup Link
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleToggleAccountActive(acc)}

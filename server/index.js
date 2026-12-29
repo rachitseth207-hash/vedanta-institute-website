@@ -9,7 +9,8 @@ const {
   normalizeEmail,
   getAuthorizedAdminEmails,
   isEmailAuthorized,
-  hashSessionToken
+  hashSessionToken,
+  createAdminInviteToken
 } = require('./db');
 
 const app = express();
@@ -442,23 +443,124 @@ app.put('/api/admin/password', requireAdmin, (req, res) => {
   }
 });
 
+// ================= ONE-TIME CLIENT PASSWORD SETUP INVITES =================
+
+function lookupValidInvite(rawToken) {
+  const token = String(rawToken || '').trim();
+  if (!token || token.length < 20) return null;
+  const tokenHash = hashSessionToken(token);
+  const row = db.prepare(`
+    SELECT
+      i.id AS invite_id,
+      i.expires_at,
+      i.used_at,
+      u.id AS user_id,
+      u.username,
+      u.email,
+      u.role,
+      u.is_active
+    FROM admin_invites i
+    JOIN admin_users u ON u.id = i.user_id
+    WHERE i.token_hash = ?
+  `).get(tokenHash);
+  if (!row) return null;
+  if (row.used_at || row.expires_at <= Date.now()) return null;
+  if (!row.is_active || row.role !== 'admin') return null;
+  if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(row.email)) return null;
+  return row;
+}
+
+app.get('/api/admin/invite/verify', (req, res) => {
+  const invite = lookupValidInvite(req.query.token);
+  if (!invite) {
+    return res.status(400).json({ valid: false, error: 'This setup link is invalid or has expired.' });
+  }
+  res.json({ valid: true, email: invite.email || invite.username, expiresAt: invite.expires_at });
+});
+
+app.post('/api/admin/invite/set-password', (req, res) => {
+  try {
+    const rateKey = `invite:${String(req.ip || req.socket?.remoteAddress || 'unknown')}`;
+    const rateCheck = checkLoginRateLimit(rateKey);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+      return res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
+    }
+
+    const { token, password } = req.body || {};
+    const invite = lookupValidInvite(token);
+    if (!invite) {
+      recordLoginFailure(rateKey);
+      return res.status(400).json({ error: 'This setup link is invalid, expired, or has already been used.' });
+    }
+    if (!password || String(password).length < 10) {
+      return res.status(400).json({ error: 'Password must be at least 10 characters long.' });
+    }
+
+    clearLoginFailures(rateKey);
+
+    // Save hashed password, consume the one-time invite, and revoke any previous sessions
+    db.prepare('UPDATE admin_users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(hashPassword(String(password)), invite.user_id);
+    db.prepare('UPDATE admin_invites SET used_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(invite.invite_id);
+    db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL')
+      .run(invite.user_id);
+
+    const { token: sessionToken } = createServerSession(
+      { id: invite.user_id, role: invite.role },
+      req
+    );
+    setSessionCookie(req, res, sessionToken);
+    db.prepare('UPDATE admin_users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').run(invite.user_id);
+
+    res.json({
+      success: true,
+      authenticated: true,
+      role: 'admin',
+      displayName: invite.email || invite.username
+    });
+  } catch (err) {
+    console.error('Invite set-password error:', err);
+    res.status(500).json({ error: 'Could not set password. Please try again.' });
+  }
+});
+
 // ================= OWNER-ONLY USER / ROLE MANAGEMENT =================
 
 function listAuthorizedUsers() {
   return db.prepare(`
-    SELECT id, username, email, role, is_active, created_at, last_login_at, updated_at
+    SELECT
+      id,
+      username,
+      email,
+      role,
+      is_active,
+      CASE WHEN password_hash = 'PASSWORD_NOT_SET' OR password_hash = '' THEN 0 ELSE 1 END AS password_set,
+      created_at,
+      last_login_at,
+      updated_at
     FROM admin_users
     ORDER BY id ASC
   `).all().map(u => ({
     ...u,
-    is_active: Boolean(u.is_active)
+    is_active: Boolean(u.is_active),
+    password_set: Boolean(u.password_set)
   }));
+}
+
+function buildSetupUrl(req, token) {
+  const proto = isSecureRequest(req) ? 'https' : 'http';
+  const host = req.get('host');
+  const setupPath = `/admin?setup=${encodeURIComponent(token)}`;
+  return { setupPath, setupUrl: host ? `${proto}://${host}${setupPath}` : setupPath };
 }
 
 app.get('/api/admin/users', requireAdmin, (req, res) => {
   try {
     res.json({
       users: listAuthorizedUsers(),
+      authorizedEmails: getAuthorizedAdminEmails(),
       emailAllowlistEnabled: getAuthorizedAdminEmails().length > 0
     });
   } catch {
@@ -468,18 +570,16 @@ app.get('/api/admin/users', requireAdmin, (req, res) => {
 
 app.post('/api/admin/users', requireAdmin, (req, res) => {
   try {
-    const { email, password, role = 'user' } = req.body || {};
+    const { email, password = '', role = 'admin' } = req.body || {};
     const normalizedEmail = normalizeEmail(email);
     if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
       return res.status(400).json({ error: 'Please provide a valid email address.' });
     }
-    if (!password || String(password).length < 10) {
-      return res.status(400).json({ error: 'Password must be at least 10 characters long.' });
-    }
+
     const assignedRole = role === 'admin' ? 'admin' : 'user';
     if (assignedRole === 'admin' && getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(normalizedEmail)) {
       return res.status(403).json({
-        error: 'This email is not in AUTHORIZED_ADMIN_EMAILS. Add it on your server environment first.'
+        error: `Add "${normalizedEmail}" to AUTHORIZED_ADMIN_EMAILS in your server environment (comma-separated) first, then try again.`
       });
     }
 
@@ -490,14 +590,55 @@ app.post('/api/admin/users', requireAdmin, (req, res) => {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
 
-    db.prepare(`
+    const rawPassword = String(password || '');
+    if (rawPassword && rawPassword.length < 10) {
+      return res.status(400).json({ error: 'Password must be at least 10 characters long (or leave blank to generate a client Setup Link).' });
+    }
+
+    const passwordHash = rawPassword ? hashPassword(rawPassword) : 'PASSWORD_NOT_SET';
+    const result = db.prepare(`
       INSERT INTO admin_users (username, email, role, is_active, password_hash)
       VALUES (?, ?, ?, 1, ?)
-    `).run(normalizedEmail, normalizedEmail, assignedRole, hashPassword(String(password)));
+    `).run(normalizedEmail, normalizedEmail, assignedRole, passwordHash);
 
-    res.status(201).json({ success: true, users: listAuthorizedUsers() });
+    let invite = null;
+    if (!rawPassword && assignedRole === 'admin') {
+      const { token, expiresAt } = createAdminInviteToken(Number(result.lastInsertRowid), 72);
+      invite = { ...buildSetupUrl(req, token), expiresAt, email: normalizedEmail };
+    }
+
+    res.status(201).json({
+      success: true,
+      users: listAuthorizedUsers(),
+      invite
+    });
   } catch {
     res.status(500).json({ error: 'Failed to create account.' });
+  }
+});
+
+app.post('/api/admin/users/:id/invite', requireAdmin, (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const target = db.prepare('SELECT id, username, email, role, is_active FROM admin_users WHERE id = ?').get(id);
+    if (!target) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+    if (!target.is_active || target.role !== 'admin') {
+      return res.status(400).json({ error: 'Setup links can only be generated for active Admin accounts.' });
+    }
+    if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(target.email)) {
+      return res.status(403).json({
+        error: `Add "${target.email}" to AUTHORIZED_ADMIN_EMAILS in your server environment first.`
+      });
+    }
+    const { token, expiresAt } = createAdminInviteToken(id, 72);
+    res.json({
+      success: true,
+      invite: { ...buildSetupUrl(req, token), expiresAt, email: target.email || target.username }
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to generate setup link.' });
   }
 });
 
@@ -555,7 +696,14 @@ app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
 
 // Explicitly block unauthenticated access to unknown /api/admin/* endpoints
 app.use('/api/admin', (req, res, next) => {
-  if (req.path === '/login' || req.path === '/logout') return next();
+  if (
+    req.path === '/login' ||
+    req.path === '/logout' ||
+    req.path === '/invite/verify' ||
+    req.path === '/invite/set-password'
+  ) {
+    return next();
+  }
   requireAdmin(req, res, next);
 });
 

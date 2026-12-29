@@ -91,6 +91,16 @@ function initDb() {
       FOREIGN KEY (user_id) REFERENCES admin_users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS admin_invites (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used_at TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES admin_users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -193,19 +203,59 @@ function initDb() {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_admin_invites_user_id ON admin_invites(user_id);
+    CREATE INDEX IF NOT EXISTS idx_admin_invites_expires_at ON admin_invites(expires_at);
   `);
 
-  // Seed initial admin only from environment variables (never hardcode default credentials)
-  const adminCount = db.prepare('SELECT COUNT(*) as count FROM admin_users').get().count;
-  if (adminCount === 0) {
-    const initialEmail = normalizeEmail(process.env.INITIAL_ADMIN_EMAIL || '');
-    const initialPassword = process.env.INITIAL_ADMIN_PASSWORD || '';
-    if (initialEmail && initialPassword && initialPassword.length >= 10) {
-      db.prepare(`
-        INSERT INTO admin_users (username, email, role, is_active, password_hash)
-        VALUES (?, ?, 'admin', 1, ?)
-      `).run(initialEmail, initialEmail, hashPassword(initialPassword));
+  // Helper to safely extract a single email even if someone accidentally pastes a comma-separated list
+  const parseSingleEmail = (raw, label) => {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    const parts = str.split(',').map(p => normalizeEmail(p)).filter(Boolean);
+    if (parts.length > 1) {
+      console.warn(`[Warning] ${label} contained multiple emails; using only "${parts[0]}". Put multiple emails in AUTHORIZED_ADMIN_EMAILS.`);
     }
+    return parts[0] || '';
+  };
+
+  // Seed missing authorized admin accounts from environment variables WITHOUT modifying existing accounts
+  const ensureEnvAdmin = (emailRaw, passwordRaw) => {
+    const email = normalizeEmail(emailRaw);
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return;
+    const existing = db.prepare(`
+      SELECT id FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ?
+    `).get(email, email);
+    if (existing) return; // Never overwrite existing account or password!
+
+    const hasValidPassword = Boolean(passwordRaw) && String(passwordRaw).length >= 10;
+    const passwordHash = hasValidPassword ? hashPassword(String(passwordRaw)) : 'PASSWORD_NOT_SET';
+    db.prepare(`
+      INSERT INTO admin_users (username, email, role, is_active, password_hash)
+      VALUES (?, ?, 'admin', 1, ?)
+    `).run(email, email, passwordHash);
+  };
+
+  const initialEmail = parseSingleEmail(process.env.INITIAL_ADMIN_EMAIL, 'INITIAL_ADMIN_EMAIL');
+  const initialPassword = process.env.INITIAL_ADMIN_PASSWORD || '';
+  const secondEmail = parseSingleEmail(process.env.SECOND_ADMIN_EMAIL, 'SECOND_ADMIN_EMAIL');
+  const secondPassword = process.env.SECOND_ADMIN_PASSWORD || '';
+
+  if (initialEmail) {
+    ensureEnvAdmin(initialEmail, initialPassword);
+  }
+  if (secondEmail) {
+    ensureEnvAdmin(secondEmail, secondPassword);
+  }
+
+  // Ensure every email in AUTHORIZED_ADMIN_EMAILS has a persistent admin record on startup
+  for (const allowedEmail of getAuthorizedAdminEmails()) {
+    const matchingPassword =
+      allowedEmail === initialEmail
+        ? initialPassword
+        : allowedEmail === secondEmail
+          ? secondPassword
+          : '';
+    ensureEnvAdmin(allowedEmail, matchingPassword);
   }
 
   // Seed default settings
@@ -629,6 +679,20 @@ function initDb() {
   }
 }
 
+function createAdminInviteToken(userId, ttlHours = 72) {
+  db.prepare('DELETE FROM admin_invites WHERE expires_at <= ?').run(Date.now());
+  // Invalidate any previous unused invites for this user so only the latest link works
+  db.prepare('UPDATE admin_invites SET used_at = CURRENT_TIMESTAMP WHERE user_id = ? AND used_at IS NULL').run(userId);
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashSessionToken(token);
+  const expiresAt = Date.now() + ttlHours * 60 * 60 * 1000;
+  db.prepare(`
+    INSERT INTO admin_invites (user_id, token_hash, expires_at)
+    VALUES (?, ?, ?)
+  `).run(userId, tokenHash, expiresAt);
+  return { token, expiresAt };
+}
+
 initDb();
 
 module.exports = {
@@ -638,6 +702,7 @@ module.exports = {
   normalizeEmail,
   getAuthorizedAdminEmails,
   isEmailAuthorized,
-  hashSessionToken
+  hashSessionToken,
+  createAdminInviteToken
 };
 
