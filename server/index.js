@@ -3,7 +3,13 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 const {
-  db,
+  initDb,
+  queryAll,
+  queryGet,
+  queryRun,
+  asDbBool,
+  nowDbExpr,
+  getStorageStatus,
   hashPassword,
   verifyPassword,
   normalizeEmail,
@@ -12,6 +18,7 @@ const {
   hashSessionToken,
   createAdminInviteToken
 } = require('./db');
+const { processImageUpload, deleteFromCloudinary } = require('./cloudinary');
 
 const app = express();
 const PORT = process.env.PORT || 3005;
@@ -36,7 +43,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '10mb' }));
 app.use('/uploads', express.static(uploadsDir));
 
 // Prevent caching of all admin API responses
@@ -55,9 +62,7 @@ function parseCookies(cookieHeader) {
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) {
-      cookies[key] = decodeURIComponent(val);
-    }
+    if (key) cookies[key] = decodeURIComponent(val);
   }
   return cookies;
 }
@@ -78,9 +83,7 @@ function setSessionCookie(req, res, token) {
     'SameSite=Lax',
     `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
   ];
-  if (isSecureRequest(req)) {
-    parts.push('Secure');
-  }
+  if (isSecureRequest(req)) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
@@ -92,17 +95,13 @@ function clearSessionCookie(req, res) {
     'SameSite=Lax',
     'Max-Age=0'
   ];
-  if (isSecureRequest(req)) {
-    parts.push('Secure');
-  }
+  if (isSecureRequest(req)) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function extractSessionToken(req) {
   const cookies = parseCookies(req.headers.cookie);
-  if (cookies[SESSION_COOKIE_NAME]) {
-    return cookies[SESSION_COOKIE_NAME];
-  }
+  if (cookies[SESSION_COOKIE_NAME]) return cookies[SESSION_COOKIE_NAME];
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ')) {
     const bearer = authHeader.slice(7).trim();
@@ -111,30 +110,27 @@ function extractSessionToken(req) {
   return null;
 }
 
-function createServerSession(user, req) {
-  // Opportunistically clean up expired sessions
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
-
+async function createServerSession(user, req) {
+  await queryRun('DELETE FROM sessions WHERE expires_at <= ?', [Date.now()]);
   const token = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashSessionToken(token);
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const ipAddress = String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
   const userAgent = String(req.headers['user-agent'] || '').slice(0, 255);
 
-  db.prepare(`
-    INSERT INTO sessions (user_id, token_hash, role, ip_address, user_agent, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(user.id, tokenHash, user.role, ipAddress, userAgent, expiresAt);
-
+  await queryRun(
+    'INSERT INTO sessions (user_id, token_hash, role, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [user.id, tokenHash, user.role, ipAddress, userAgent, expiresAt]
+  );
   return { token, expiresAt };
 }
 
-function getAuthenticatedSession(req) {
+async function getAuthenticatedSession(req) {
   const token = extractSessionToken(req);
   if (!token) return null;
   const tokenHash = hashSessionToken(token);
-  const row = db.prepare(`
-    SELECT
+  const row = await queryGet(
+    `SELECT
       s.id AS session_id,
       s.token_hash,
       s.expires_at,
@@ -146,35 +142,40 @@ function getAuthenticatedSession(req) {
       u.is_active
     FROM sessions s
     JOIN admin_users u ON u.id = s.user_id
-    WHERE s.token_hash = ?
-  `).get(tokenHash);
-
+    WHERE s.token_hash = ?`,
+    [tokenHash]
+  );
   if (!row) return null;
-  if (row.revoked_at || row.expires_at <= Date.now()) return null;
+  if (row.revoked_at || Number(row.expires_at) <= Date.now()) return null;
   if (!row.is_active) return null;
   return row;
 }
 
-function requireAdmin(req, res, next) {
-  const session = getAuthenticatedSession(req);
-  if (!session) {
-    return res.status(401).json({ error: 'Unauthorized. Please sign in with an authorized administrator account.' });
+async function requireAdmin(req, res, next) {
+  try {
+    const session = await getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Unauthorized. Please sign in with an authorized administrator account.' });
+    }
+    if (session.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden. Administrator privileges are required.' });
+    }
+    if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(session.email)) {
+      return res.status(403).json({ error: 'Forbidden. This account is not authorized for administrator access.' });
+    }
+    req.admin = {
+      id: Number(session.user_id),
+      username: session.username,
+      email: session.email || '',
+      role: session.role,
+      sessionId: Number(session.session_id),
+      tokenHash: session.token_hash
+    };
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', err);
+    res.status(500).json({ error: 'Authentication check failed.' });
   }
-  if (session.role !== 'admin') {
-    return res.status(403).json({ error: 'Forbidden. Administrator privileges are required.' });
-  }
-  if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(session.email)) {
-    return res.status(403).json({ error: 'Forbidden. This account is not authorized for administrator access.' });
-  }
-  req.admin = {
-    id: session.user_id,
-    username: session.username,
-    email: session.email || '',
-    role: session.role,
-    sessionId: session.session_id,
-    tokenHash: session.token_hash
-  };
-  next();
 }
 
 // In-memory login rate limiter (per IP)
@@ -183,9 +184,7 @@ const loginAttempts = new Map();
 function checkLoginRateLimit(key) {
   const now = Date.now();
   const entry = loginAttempts.get(key);
-  if (!entry || now - entry.windowStart > LOGIN_WINDOW_MS) {
-    return { allowed: true };
-  }
+  if (!entry || now - entry.windowStart > LOGIN_WINDOW_MS) return { allowed: true };
   if (entry.count >= LOGIN_MAX_ATTEMPTS) {
     const retryAfterSec = Math.ceil((LOGIN_WINDOW_MS - (now - entry.windowStart)) / 1000);
     return { allowed: false, retryAfterSec };
@@ -207,33 +206,16 @@ function clearLoginFailures(key) {
   loginAttempts.delete(key);
 }
 
-// Helper to save base64 image to /uploads if provided
-function processImageUpload(imageInput, prefix = 'img') {
-  if (!imageInput || typeof imageInput !== 'string') return '';
-  if (imageInput.startsWith('data:image/')) {
-    const matches = imageInput.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-    if (matches && matches.length === 3) {
-      const ext = matches[1] === 'jpeg' ? 'jpg' : matches[1].replace('+xml', '');
-      const buffer = Buffer.from(matches[2], 'base64');
-      const filename = `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-      fs.writeFileSync(path.join(uploadsDir, filename), buffer);
-      return `/uploads/${filename}`;
-    }
-  }
-  return imageInput.trim();
-}
-
 // Helper to fetch all public data in one fast call
-function getPublicData() {
-  const settingsRows = db.prepare('SELECT key, value FROM settings').all();
+async function getPublicData() {
+  const settingsRows = await queryAll('SELECT key, value FROM settings');
   const settings = {};
-  for (const row of settingsRows) {
-    settings[row.key] = row.value;
-  }
+  for (const row of settingsRows) settings[row.key] = row.value;
 
-  const coursesRaw = db.prepare('SELECT * FROM courses ORDER BY sort_order ASC, id ASC').all();
+  const coursesRaw = await queryAll('SELECT * FROM courses ORDER BY sort_order ASC, id ASC');
   const courses = coursesRaw.map(c => ({
     ...c,
+    id: Number(c.id),
     popular: Boolean(c.popular),
     highlights: (() => {
       try {
@@ -244,17 +226,23 @@ function getPublicData() {
     })()
   }));
 
-  const fees = db.prepare('SELECT * FROM fees ORDER BY sort_order ASC, id ASC').all();
-  const faculty = db.prepare('SELECT * FROM faculty ORDER BY id ASC').all().map(f => ({
+  const fees = (await queryAll('SELECT * FROM fees ORDER BY sort_order ASC, id ASC')).map(f => ({
     ...f,
+    id: Number(f.id)
+  }));
+  const faculty = (await queryAll('SELECT * FROM faculty ORDER BY id ASC')).map(f => ({
+    ...f,
+    id: Number(f.id),
     is_placeholder: Boolean(f.is_placeholder)
   }));
-  const gallery = db.prepare('SELECT * FROM gallery ORDER BY id DESC').all().map(g => ({
+  const gallery = (await queryAll('SELECT * FROM gallery ORDER BY id DESC')).map(g => ({
     ...g,
+    id: Number(g.id),
     is_placeholder: Boolean(g.is_placeholder)
   }));
-  const testimonials = db.prepare('SELECT * FROM testimonials ORDER BY id DESC').all().map(t => ({
+  const testimonials = (await queryAll('SELECT * FROM testimonials ORDER BY id DESC')).map(t => ({
     ...t,
+    id: Number(t.id),
     is_placeholder: Boolean(t.is_placeholder)
   }));
 
@@ -263,16 +251,16 @@ function getPublicData() {
 
 // ================= PUBLIC API ROUTES =================
 
-app.get('/api/public/data', (req, res) => {
+app.get('/api/public/data', async (req, res) => {
   try {
-    res.json(getPublicData());
+    res.json(await getPublicData());
   } catch (err) {
     console.error('Error fetching public data:', err);
     res.status(500).json({ error: 'Failed to load institute data' });
   }
 });
 
-app.post('/api/enquiries', (req, res) => {
+app.post('/api/enquiries', async (req, res) => {
   try {
     const {
       student_name,
@@ -297,25 +285,26 @@ app.post('/api/enquiries', (req, res) => {
       return res.status(400).json({ error: 'Please select a Class or Course of interest.' });
     }
 
-    const stmt = db.prepare(`
-      INSERT INTO enquiries (student_name, parent_name, mobile, email, course_interested, board, preferred_batch, message, enquiry_type, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'New')
-    `);
-    const result = stmt.run(
-      String(student_name).trim(),
-      String(parent_name || '').trim(),
-      String(mobile).trim(),
-      String(email || '').trim(),
-      String(course_interested).trim(),
-      String(board || 'CBSE').trim(),
-      String(preferred_batch || 'Morning Batch').trim(),
-      String(message || '').trim(),
-      String(enquiry_type || 'Admission').trim()
+    const result = await queryRun(
+      `INSERT INTO enquiries (student_name, parent_name, mobile, email, course_interested, board, preferred_batch, message, enquiry_type, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'New')`,
+      [
+        String(student_name).trim(),
+        String(parent_name || '').trim(),
+        String(mobile).trim(),
+        String(email || '').trim(),
+        String(course_interested).trim(),
+        String(board || 'CBSE').trim(),
+        String(preferred_batch || 'Morning Batch').trim(),
+        String(message || '').trim(),
+        String(enquiry_type || 'Admission').trim()
+      ],
+      { returningId: true }
     );
 
     res.status(201).json({
       success: true,
-      id: Number(result.lastInsertRowid),
+      id: result.lastInsertRowid,
       message: 'Your enquiry has been recorded successfully. Vedanta Institute will contact you shortly.'
     });
   } catch (err) {
@@ -326,7 +315,7 @@ app.post('/api/enquiries', (req, res) => {
 
 // ================= ADMIN AUTH & RBAC ROUTES =================
 
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', async (req, res) => {
   try {
     const rateKey = String(req.ip || req.socket?.remoteAddress || 'unknown');
     const rateCheck = checkLoginRateLimit(rateKey);
@@ -344,48 +333,42 @@ app.post('/api/admin/login', (req, res) => {
     }
 
     const normalizedId = normalizeEmail(rawId);
-    const user = db.prepare(`
-      SELECT id, username, email, role, is_active, password_hash
-      FROM admin_users
-      WHERE LOWER(email) = ? OR LOWER(username) = ?
-      LIMIT 1
-    `).get(normalizedId, normalizedId);
+    const user = await queryGet(
+      `SELECT id, username, email, role, is_active, password_hash
+       FROM admin_users
+       WHERE LOWER(email) = ? OR LOWER(username) = ?
+       LIMIT 1`,
+      [normalizedId, normalizedId]
+    );
 
     const invalidResponse = () => {
       recordLoginFailure(rateKey);
       return res.status(401).json({ error: 'Invalid credentials or unauthorized account.' });
     };
 
-    if (!user || !user.is_active) {
-      return invalidResponse();
-    }
+    if (!user || !user.is_active) return invalidResponse();
+    if (!verifyPassword(String(password), user.password_hash)) return invalidResponse();
 
-    if (!verifyPassword(String(password), user.password_hash)) {
-      return invalidResponse();
-    }
-
-    // Strict RBAC: only accounts with role 'admin' can access the admin panel
     if (user.role !== 'admin') {
       recordLoginFailure(rateKey);
       return res.status(403).json({ error: 'Access denied. Administrator privileges are required.' });
     }
-
-    // Optional strict allowlist enforced via AUTHORIZED_ADMIN_EMAILS environment variable
     if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(user.email)) {
       recordLoginFailure(rateKey);
       return res.status(403).json({ error: 'Access denied. This email is not authorized for admin access.' });
     }
 
     clearLoginFailures(rateKey);
-    const { token } = createServerSession(user, req);
+    const { token } = await createServerSession(user, req);
     setSessionCookie(req, res, token);
 
-    db.prepare('UPDATE admin_users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').run(user.id);
+    await queryRun(`UPDATE admin_users SET last_login_at = ${nowDbExpr()} WHERE id = ?`, [user.id]);
 
     res.json({
       authenticated: true,
       role: 'admin',
-      displayName: user.email || user.username
+      displayName: user.email || user.username,
+      storage: getStorageStatus()
     });
   } catch (err) {
     console.error('Login error:', err);
@@ -393,12 +376,14 @@ app.post('/api/admin/login', (req, res) => {
   }
 });
 
-app.post('/api/admin/logout', (req, res) => {
+app.post('/api/admin/logout', async (req, res) => {
   try {
     const token = extractSessionToken(req);
     if (token) {
-      const tokenHash = hashSessionToken(token);
-      db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_hash = ?').run(tokenHash);
+      await queryRun(
+        `UPDATE sessions SET revoked_at = ${nowDbExpr()} WHERE token_hash = ?`,
+        [hashSessionToken(token)]
+      );
     }
     clearSessionCookie(req, res);
     res.json({ success: true, message: 'Signed out securely.' });
@@ -413,29 +398,29 @@ app.get('/api/admin/verify', requireAdmin, (req, res) => {
     valid: true,
     role: req.admin.role,
     displayName: req.admin.email || req.admin.username,
-    emailAllowlistEnabled: getAuthorizedAdminEmails().length > 0
+    emailAllowlistEnabled: getAuthorizedAdminEmails().length > 0,
+    storage: getStorageStatus()
   });
 });
 
-app.put('/api/admin/password', requireAdmin, (req, res) => {
+app.put('/api/admin/password', requireAdmin, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
     if (!newPassword || String(newPassword).length < 10) {
       return res.status(400).json({ error: 'New password must be at least 10 characters long.' });
     }
-    const user = db.prepare('SELECT id, password_hash FROM admin_users WHERE id = ?').get(req.admin.id);
+    const user = await queryGet('SELECT id, password_hash FROM admin_users WHERE id = ?', [req.admin.id]);
     if (!user || !verifyPassword(String(currentPassword || ''), user.password_hash)) {
       return res.status(400).json({ error: 'Current password is incorrect.' });
     }
-    db.prepare('UPDATE admin_users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(hashPassword(String(newPassword)), req.admin.id);
-
-    // Revoke all other active sessions for this user after password change
-    db.prepare(`
-      UPDATE sessions
-      SET revoked_at = CURRENT_TIMESTAMP
-      WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL
-    `).run(req.admin.id, req.admin.tokenHash);
+    await queryRun(
+      `UPDATE admin_users SET password_hash = ?, updated_at = ${nowDbExpr()} WHERE id = ?`,
+      [hashPassword(String(newPassword)), req.admin.id]
+    );
+    await queryRun(
+      `UPDATE sessions SET revoked_at = ${nowDbExpr()} WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL`,
+      [req.admin.id, req.admin.tokenHash]
+    );
 
     res.json({ success: true, message: 'Admin password updated and other sessions signed out.' });
   } catch {
@@ -445,12 +430,11 @@ app.put('/api/admin/password', requireAdmin, (req, res) => {
 
 // ================= ONE-TIME CLIENT PASSWORD SETUP INVITES =================
 
-function lookupValidInvite(rawToken) {
+async function lookupValidInvite(rawToken) {
   const token = String(rawToken || '').trim();
   if (!token || token.length < 20) return null;
-  const tokenHash = hashSessionToken(token);
-  const row = db.prepare(`
-    SELECT
+  const row = await queryGet(
+    `SELECT
       i.id AS invite_id,
       i.expires_at,
       i.used_at,
@@ -461,24 +445,29 @@ function lookupValidInvite(rawToken) {
       u.is_active
     FROM admin_invites i
     JOIN admin_users u ON u.id = i.user_id
-    WHERE i.token_hash = ?
-  `).get(tokenHash);
+    WHERE i.token_hash = ?`,
+    [hashSessionToken(token)]
+  );
   if (!row) return null;
-  if (row.used_at || row.expires_at <= Date.now()) return null;
+  if (row.used_at || Number(row.expires_at) <= Date.now()) return null;
   if (!row.is_active || row.role !== 'admin') return null;
   if (getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(row.email)) return null;
   return row;
 }
 
-app.get('/api/admin/invite/verify', (req, res) => {
-  const invite = lookupValidInvite(req.query.token);
-  if (!invite) {
-    return res.status(400).json({ valid: false, error: 'This setup link is invalid or has expired.' });
+app.get('/api/admin/invite/verify', async (req, res) => {
+  try {
+    const invite = await lookupValidInvite(req.query.token);
+    if (!invite) {
+      return res.status(400).json({ valid: false, error: 'This setup link is invalid or has expired.' });
+    }
+    res.json({ valid: true, email: invite.email || invite.username, expiresAt: Number(invite.expires_at) });
+  } catch {
+    res.status(500).json({ valid: false, error: 'Could not verify setup link.' });
   }
-  res.json({ valid: true, email: invite.email || invite.username, expiresAt: invite.expires_at });
 });
 
-app.post('/api/admin/invite/set-password', (req, res) => {
+app.post('/api/admin/invite/set-password', async (req, res) => {
   try {
     const rateKey = `invite:${String(req.ip || req.socket?.remoteAddress || 'unknown')}`;
     const rateCheck = checkLoginRateLimit(rateKey);
@@ -488,7 +477,7 @@ app.post('/api/admin/invite/set-password', (req, res) => {
     }
 
     const { token, password } = req.body || {};
-    const invite = lookupValidInvite(token);
+    const invite = await lookupValidInvite(token);
     if (!invite) {
       recordLoginFailure(rateKey);
       return res.status(400).json({ error: 'This setup link is invalid, expired, or has already been used.' });
@@ -498,27 +487,29 @@ app.post('/api/admin/invite/set-password', (req, res) => {
     }
 
     clearLoginFailures(rateKey);
+    await queryRun(
+      `UPDATE admin_users SET password_hash = ?, updated_at = ${nowDbExpr()} WHERE id = ?`,
+      [hashPassword(String(password)), invite.user_id]
+    );
+    await queryRun(`UPDATE admin_invites SET used_at = ${nowDbExpr()} WHERE id = ?`, [invite.invite_id]);
+    await queryRun(
+      `UPDATE sessions SET revoked_at = ${nowDbExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
+      [invite.user_id]
+    );
 
-    // Save hashed password, consume the one-time invite, and revoke any previous sessions
-    db.prepare('UPDATE admin_users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(hashPassword(String(password)), invite.user_id);
-    db.prepare('UPDATE admin_invites SET used_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(invite.invite_id);
-    db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL')
-      .run(invite.user_id);
-
-    const { token: sessionToken } = createServerSession(
+    const { token: sessionToken } = await createServerSession(
       { id: invite.user_id, role: invite.role },
       req
     );
     setSessionCookie(req, res, sessionToken);
-    db.prepare('UPDATE admin_users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').run(invite.user_id);
+    await queryRun(`UPDATE admin_users SET last_login_at = ${nowDbExpr()} WHERE id = ?`, [invite.user_id]);
 
     res.json({
       success: true,
       authenticated: true,
       role: 'admin',
-      displayName: invite.email || invite.username
+      displayName: invite.email || invite.username,
+      storage: getStorageStatus()
     });
   } catch (err) {
     console.error('Invite set-password error:', err);
@@ -528,9 +519,9 @@ app.post('/api/admin/invite/set-password', (req, res) => {
 
 // ================= OWNER-ONLY USER / ROLE MANAGEMENT =================
 
-function listAuthorizedUsers() {
-  return db.prepare(`
-    SELECT
+async function listAuthorizedUsers() {
+  const rows = await queryAll(
+    `SELECT
       id,
       username,
       email,
@@ -541,11 +532,13 @@ function listAuthorizedUsers() {
       last_login_at,
       updated_at
     FROM admin_users
-    ORDER BY id ASC
-  `).all().map(u => ({
+    ORDER BY id ASC`
+  );
+  return rows.map(u => ({
     ...u,
+    id: Number(u.id),
     is_active: Boolean(u.is_active),
-    password_set: Boolean(u.password_set)
+    password_set: Boolean(Number(u.password_set))
   }));
 }
 
@@ -556,10 +549,10 @@ function buildSetupUrl(req, token) {
   return { setupPath, setupUrl: host ? `${proto}://${host}${setupPath}` : setupPath };
 }
 
-app.get('/api/admin/users', requireAdmin, (req, res) => {
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
   try {
     res.json({
-      users: listAuthorizedUsers(),
+      users: await listAuthorizedUsers(),
       authorizedEmails: getAuthorizedAdminEmails(),
       emailAllowlistEnabled: getAuthorizedAdminEmails().length > 0
     });
@@ -568,7 +561,7 @@ app.get('/api/admin/users', requireAdmin, (req, res) => {
   }
 });
 
-app.post('/api/admin/users', requireAdmin, (req, res) => {
+app.post('/api/admin/users', requireAdmin, async (req, res) => {
   try {
     const { email, password = '', role = 'admin' } = req.body || {};
     const normalizedEmail = normalizeEmail(email);
@@ -583,9 +576,10 @@ app.post('/api/admin/users', requireAdmin, (req, res) => {
       });
     }
 
-    const existing = db.prepare(`
-      SELECT id FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ?
-    `).get(normalizedEmail, normalizedEmail);
+    const existing = await queryGet(
+      'SELECT id FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ?',
+      [normalizedEmail, normalizedEmail]
+    );
     if (existing) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
@@ -596,20 +590,21 @@ app.post('/api/admin/users', requireAdmin, (req, res) => {
     }
 
     const passwordHash = rawPassword ? hashPassword(rawPassword) : 'PASSWORD_NOT_SET';
-    const result = db.prepare(`
-      INSERT INTO admin_users (username, email, role, is_active, password_hash)
-      VALUES (?, ?, ?, 1, ?)
-    `).run(normalizedEmail, normalizedEmail, assignedRole, passwordHash);
+    const result = await queryRun(
+      'INSERT INTO admin_users (username, email, role, is_active, password_hash) VALUES (?, ?, ?, ?, ?)',
+      [normalizedEmail, normalizedEmail, assignedRole, asDbBool(true), passwordHash],
+      { returningId: true }
+    );
 
     let invite = null;
     if (!rawPassword && assignedRole === 'admin') {
-      const { token, expiresAt } = createAdminInviteToken(Number(result.lastInsertRowid), 72);
+      const { token, expiresAt } = await createAdminInviteToken(result.lastInsertRowid, 72);
       invite = { ...buildSetupUrl(req, token), expiresAt, email: normalizedEmail };
     }
 
     res.status(201).json({
       success: true,
-      users: listAuthorizedUsers(),
+      users: await listAuthorizedUsers(),
       invite
     });
   } catch {
@@ -617,13 +612,11 @@ app.post('/api/admin/users', requireAdmin, (req, res) => {
   }
 });
 
-app.post('/api/admin/users/:id/invite', requireAdmin, (req, res) => {
+app.post('/api/admin/users/:id/invite', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const target = db.prepare('SELECT id, username, email, role, is_active FROM admin_users WHERE id = ?').get(id);
-    if (!target) {
-      return res.status(404).json({ error: 'Account not found.' });
-    }
+    const target = await queryGet('SELECT id, username, email, role, is_active FROM admin_users WHERE id = ?', [id]);
+    if (!target) return res.status(404).json({ error: 'Account not found.' });
     if (!target.is_active || target.role !== 'admin') {
       return res.status(400).json({ error: 'Setup links can only be generated for active Admin accounts.' });
     }
@@ -632,7 +625,7 @@ app.post('/api/admin/users/:id/invite', requireAdmin, (req, res) => {
         error: `Add "${target.email}" to AUTHORIZED_ADMIN_EMAILS in your server environment first.`
       });
     }
-    const { token, expiresAt } = createAdminInviteToken(id, 72);
+    const { token, expiresAt } = await createAdminInviteToken(id, 72);
     res.json({
       success: true,
       invite: { ...buildSetupUrl(req, token), expiresAt, email: target.email || target.username }
@@ -642,53 +635,49 @@ app.post('/api/admin/users/:id/invite', requireAdmin, (req, res) => {
   }
 });
 
-app.put('/api/admin/users/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const target = db.prepare('SELECT id, email, role, is_active FROM admin_users WHERE id = ?').get(id);
-    if (!target) {
-      return res.status(404).json({ error: 'Account not found.' });
-    }
+    const target = await queryGet('SELECT id, email, role, is_active FROM admin_users WHERE id = ?', [id]);
+    if (!target) return res.status(404).json({ error: 'Account not found.' });
 
     const nextRole = req.body?.role ? (req.body.role === 'admin' ? 'admin' : 'user') : target.role;
-    const nextActive = typeof req.body?.is_active === 'boolean' ? (req.body.is_active ? 1 : 0) : target.is_active;
+    const nextActive = typeof req.body?.is_active === 'boolean' ? req.body.is_active : Boolean(target.is_active);
 
     if (id === req.admin.id && (nextRole !== 'admin' || !nextActive)) {
       return res.status(400).json({ error: 'You cannot deactivate or demote your own currently signed-in admin account.' });
     }
-
     if (nextRole === 'admin' && getAuthorizedAdminEmails().length > 0 && !isEmailAuthorized(target.email)) {
-      return res.status(403).json({
-        error: 'This email is not in AUTHORIZED_ADMIN_EMAILS.'
-      });
+      return res.status(403).json({ error: 'This email is not in AUTHORIZED_ADMIN_EMAILS.' });
     }
 
-    db.prepare(`
-      UPDATE admin_users
-      SET role = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(nextRole, nextActive, id);
-
-    // Revoke all sessions immediately if deactivated or demoted from admin
+    await queryRun(
+      `UPDATE admin_users SET role = ?, is_active = ?, updated_at = ${nowDbExpr()} WHERE id = ?`,
+      [nextRole, asDbBool(nextActive), id]
+    );
     if (!nextActive || nextRole !== 'admin') {
-      db.prepare('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL').run(id);
+      await queryRun(
+        `UPDATE sessions SET revoked_at = ${nowDbExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
+        [id]
+      );
     }
 
-    res.json({ success: true, users: listAuthorizedUsers() });
+    res.json({ success: true, users: await listAuthorizedUsers() });
   } catch {
     res.status(500).json({ error: 'Failed to update account.' });
   }
 });
 
-app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     if (id === req.admin.id) {
       return res.status(400).json({ error: 'You cannot delete your own currently signed-in admin account.' });
     }
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM admin_users WHERE id = ?').run(id);
-    res.json({ success: true, users: listAuthorizedUsers() });
+    await queryRun('DELETE FROM sessions WHERE user_id = ?', [id]);
+    await queryRun('DELETE FROM admin_invites WHERE user_id = ?', [id]);
+    await queryRun('DELETE FROM admin_users WHERE id = ?', [id]);
+    res.json({ success: true, users: await listAuthorizedUsers() });
   } catch {
     res.status(500).json({ error: 'Failed to delete account.' });
   }
@@ -709,19 +698,18 @@ app.use('/api/admin', (req, res, next) => {
 
 // ================= ADMIN SETTINGS ROUTES =================
 
-app.put('/api/admin/settings', requireAdmin, (req, res) => {
+app.put('/api/admin/settings', requireAdmin, async (req, res) => {
   try {
     const updates = req.body || {};
-    const upsert = db.prepare(`
-      INSERT INTO settings (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    `);
     for (const [key, value] of Object.entries(updates)) {
       if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-        upsert.run(key, String(value));
+        await queryRun(
+          'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
+          [key, String(value)]
+        );
       }
     }
-    res.json({ success: true, data: getPublicData().settings });
+    res.json({ success: true, data: (await getPublicData()).settings });
   } catch (err) {
     console.error('Error updating settings:', err);
     res.status(500).json({ error: 'Failed to update institute settings' });
@@ -730,7 +718,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
 
 // ================= ADMIN COURSES CRUD =================
 
-app.post('/api/admin/courses', requireAdmin, (req, res) => {
+app.post('/api/admin/courses', requireAdmin, async (req, res) => {
   try {
     const {
       title,
@@ -748,28 +736,29 @@ app.post('/api/admin/courses', requireAdmin, (req, res) => {
       ? JSON.stringify(highlights)
       : JSON.stringify(String(highlights).split(',').map(s => s.trim()).filter(Boolean));
 
-    const result = db.prepare(`
-      INSERT INTO courses (title, category, board, eligibility, description, highlights, popular, sort_order)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      String(title).trim(),
-      String(category).trim(),
-      String(board).trim(),
-      String(eligibility).trim(),
-      String(description).trim(),
-      parsedHighlights,
-      popular ? 1 : 0,
-      Number(sort_order) || 100
+    const result = await queryRun(
+      'INSERT INTO courses (title, category, board, eligibility, description, highlights, popular, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        String(title).trim(),
+        String(category).trim(),
+        String(board).trim(),
+        String(eligibility).trim(),
+        String(description).trim(),
+        parsedHighlights,
+        asDbBool(popular),
+        Number(sort_order) || 100
+      ],
+      { returningId: true }
     );
 
-    res.status(201).json({ success: true, id: Number(result.lastInsertRowid), courses: getPublicData().courses });
+    res.status(201).json({ success: true, id: result.lastInsertRowid, courses: (await getPublicData()).courses });
   } catch (err) {
     console.error('Error creating course:', err);
     res.status(500).json({ error: 'Failed to add course' });
   }
 });
 
-app.put('/api/admin/courses/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/courses/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const {
@@ -788,41 +777,42 @@ app.put('/api/admin/courses/:id', requireAdmin, (req, res) => {
       ? JSON.stringify(highlights)
       : JSON.stringify(String(highlights).split(',').map(s => s.trim()).filter(Boolean));
 
-    db.prepare(`
-      UPDATE courses
-      SET title = ?, category = ?, board = ?, eligibility = ?, description = ?, highlights = ?, popular = ?, sort_order = ?
-      WHERE id = ?
-    `).run(
-      String(title).trim(),
-      String(category).trim(),
-      String(board).trim(),
-      String(eligibility).trim(),
-      String(description).trim(),
-      parsedHighlights,
-      popular ? 1 : 0,
-      Number(sort_order) || 100,
-      id
+    await queryRun(
+      `UPDATE courses
+       SET title = ?, category = ?, board = ?, eligibility = ?, description = ?, highlights = ?, popular = ?, sort_order = ?
+       WHERE id = ?`,
+      [
+        String(title).trim(),
+        String(category).trim(),
+        String(board).trim(),
+        String(eligibility).trim(),
+        String(description).trim(),
+        parsedHighlights,
+        asDbBool(popular),
+        Number(sort_order) || 100,
+        id
+      ]
     );
 
-    res.json({ success: true, courses: getPublicData().courses });
+    res.json({ success: true, courses: (await getPublicData()).courses });
   } catch (err) {
     console.error('Error updating course:', err);
     res.status(500).json({ error: 'Failed to update course' });
   }
 });
 
-app.delete('/api/admin/courses/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/courses/:id', requireAdmin, async (req, res) => {
   try {
-    db.prepare('DELETE FROM courses WHERE id = ?').run(Number(req.params.id));
-    res.json({ success: true, courses: getPublicData().courses });
-  } catch (err) {
+    await queryRun('DELETE FROM courses WHERE id = ?', [Number(req.params.id)]);
+    res.json({ success: true, courses: (await getPublicData()).courses });
+  } catch {
     res.status(500).json({ error: 'Failed to delete course' });
   }
 });
 
 // ================= ADMIN FEES CRUD =================
 
-app.post('/api/admin/fees', requireAdmin, (req, res) => {
+app.post('/api/admin/fees', requireAdmin, async (req, res) => {
   try {
     const {
       group_name = 'Classes 5th to 8th',
@@ -836,26 +826,26 @@ app.post('/api/admin/fees', requireAdmin, (req, res) => {
 
     if (!course_name) return res.status(400).json({ error: 'Course/Class name is required.' });
 
-    db.prepare(`
-      INSERT INTO fees (group_name, course_name, monthly_fee, admission_fee, study_material_fee, other_charges, sort_order)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      String(group_name).trim(),
-      String(course_name).trim(),
-      String(monthly_fee).trim(),
-      String(admission_fee).trim(),
-      String(study_material_fee).trim(),
-      String(other_charges).trim(),
-      Number(sort_order) || 100
+    await queryRun(
+      'INSERT INTO fees (group_name, course_name, monthly_fee, admission_fee, study_material_fee, other_charges, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        String(group_name).trim(),
+        String(course_name).trim(),
+        String(monthly_fee).trim(),
+        String(admission_fee).trim(),
+        String(study_material_fee).trim(),
+        String(other_charges).trim(),
+        Number(sort_order) || 100
+      ]
     );
 
-    res.status(201).json({ success: true, fees: getPublicData().fees });
-  } catch (err) {
+    res.status(201).json({ success: true, fees: (await getPublicData()).fees });
+  } catch {
     res.status(500).json({ error: 'Failed to add fee row' });
   }
 });
 
-app.put('/api/admin/fees/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/fees/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const {
@@ -868,39 +858,40 @@ app.put('/api/admin/fees/:id', requireAdmin, (req, res) => {
       sort_order = 100
     } = req.body || {};
 
-    db.prepare(`
-      UPDATE fees
-      SET group_name = ?, course_name = ?, monthly_fee = ?, admission_fee = ?, study_material_fee = ?, other_charges = ?, sort_order = ?
-      WHERE id = ?
-    `).run(
-      String(group_name).trim(),
-      String(course_name).trim(),
-      String(monthly_fee).trim(),
-      String(admission_fee).trim(),
-      String(study_material_fee).trim(),
-      String(other_charges).trim(),
-      Number(sort_order) || 100,
-      id
+    await queryRun(
+      `UPDATE fees
+       SET group_name = ?, course_name = ?, monthly_fee = ?, admission_fee = ?, study_material_fee = ?, other_charges = ?, sort_order = ?
+       WHERE id = ?`,
+      [
+        String(group_name).trim(),
+        String(course_name).trim(),
+        String(monthly_fee).trim(),
+        String(admission_fee).trim(),
+        String(study_material_fee).trim(),
+        String(other_charges).trim(),
+        Number(sort_order) || 100,
+        id
+      ]
     );
 
-    res.json({ success: true, fees: getPublicData().fees });
-  } catch (err) {
+    res.json({ success: true, fees: (await getPublicData()).fees });
+  } catch {
     res.status(500).json({ error: 'Failed to update fee structure' });
   }
 });
 
-app.delete('/api/admin/fees/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/fees/:id', requireAdmin, async (req, res) => {
   try {
-    db.prepare('DELETE FROM fees WHERE id = ?').run(Number(req.params.id));
-    res.json({ success: true, fees: getPublicData().fees });
-  } catch (err) {
+    await queryRun('DELETE FROM fees WHERE id = ?', [Number(req.params.id)]);
+    res.json({ success: true, fees: (await getPublicData()).fees });
+  } catch {
     res.status(500).json({ error: 'Failed to delete fee entry' });
   }
 });
 
 // ================= ADMIN FACULTY CRUD =================
 
-app.post('/api/admin/faculty', requireAdmin, (req, res) => {
+app.post('/api/admin/faculty', requireAdmin, async (req, res) => {
   try {
     const {
       name,
@@ -914,31 +905,34 @@ app.post('/api/admin/faculty', requireAdmin, (req, res) => {
     } = req.body || {};
 
     if (!name || !role) return res.status(400).json({ error: 'Faculty name and role are required.' });
-    const savedPhoto = processImageUpload(photo_url, 'faculty');
+    const uploaded = await processImageUpload(photo_url, 'faculty', uploadsDir);
 
-    db.prepare(`
-      INSERT INTO faculty (name, role, department, qualifications, experience, bio, photo_url, is_placeholder)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      String(name).trim(),
-      String(role).trim(),
-      String(department).trim(),
-      String(qualifications).trim(),
-      String(experience).trim(),
-      String(bio).trim(),
-      savedPhoto,
-      is_placeholder ? 1 : 0
+    await queryRun(
+      'INSERT INTO faculty (name, role, department, qualifications, experience, bio, photo_url, photo_public_id, is_placeholder) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        String(name).trim(),
+        String(role).trim(),
+        String(department).trim(),
+        String(qualifications).trim(),
+        String(experience).trim(),
+        String(bio).trim(),
+        uploaded.url,
+        uploaded.publicId || '',
+        asDbBool(is_placeholder)
+      ]
     );
 
-    res.status(201).json({ success: true, faculty: getPublicData().faculty });
+    res.status(201).json({ success: true, faculty: (await getPublicData()).faculty });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to add faculty member' });
+    console.error('Error adding faculty:', err);
+    res.status(err.statusCode || 500).json({ error: err.message || 'Failed to add faculty member' });
   }
 });
 
-app.put('/api/admin/faculty/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/faculty/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
+    const existing = await queryGet('SELECT photo_url, photo_public_id FROM faculty WHERE id = ?', [id]);
     const {
       name,
       role,
@@ -950,42 +944,60 @@ app.put('/api/admin/faculty/:id', requireAdmin, (req, res) => {
       is_placeholder = false
     } = req.body || {};
 
-    const savedPhoto = processImageUpload(photo_url, 'faculty');
+    const uploaded = await processImageUpload(photo_url, 'faculty', uploadsDir);
+    const nextPublicId =
+      uploaded.storage === 'cloudinary'
+        ? uploaded.publicId
+        : uploaded.url === existing?.photo_url
+          ? (existing?.photo_public_id || '')
+          : '';
 
-    db.prepare(`
-      UPDATE faculty
-      SET name = ?, role = ?, department = ?, qualifications = ?, experience = ?, bio = ?, photo_url = ?, is_placeholder = ?
-      WHERE id = ?
-    `).run(
-      String(name).trim(),
-      String(role).trim(),
-      String(department).trim(),
-      String(qualifications).trim(),
-      String(experience).trim(),
-      String(bio).trim(),
-      savedPhoto,
-      is_placeholder ? 1 : 0,
-      id
+    await queryRun(
+      `UPDATE faculty
+       SET name = ?, role = ?, department = ?, qualifications = ?, experience = ?, bio = ?, photo_url = ?, photo_public_id = ?, is_placeholder = ?
+       WHERE id = ?`,
+      [
+        String(name).trim(),
+        String(role).trim(),
+        String(department).trim(),
+        String(qualifications).trim(),
+        String(experience).trim(),
+        String(bio).trim(),
+        uploaded.url,
+        nextPublicId,
+        asDbBool(is_placeholder),
+        id
+      ]
     );
 
-    res.json({ success: true, faculty: getPublicData().faculty });
+    if (existing?.photo_public_id && existing.photo_public_id !== nextPublicId) {
+      deleteFromCloudinary(existing.photo_public_id).catch(() => {});
+    }
+
+    res.json({ success: true, faculty: (await getPublicData()).faculty });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update faculty profile' });
+    console.error('Error updating faculty:', err);
+    res.status(err.statusCode || 500).json({ error: err.message || 'Failed to update faculty profile' });
   }
 });
 
-app.delete('/api/admin/faculty/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/faculty/:id', requireAdmin, async (req, res) => {
   try {
-    db.prepare('DELETE FROM faculty WHERE id = ?').run(Number(req.params.id));
-    res.json({ success: true, faculty: getPublicData().faculty });
-  } catch (err) {
+    const id = Number(req.params.id);
+    const existing = await queryGet('SELECT photo_public_id FROM faculty WHERE id = ?', [id]);
+    await queryRun('DELETE FROM faculty WHERE id = ?', [id]);
+    if (existing?.photo_public_id) {
+      deleteFromCloudinary(existing.photo_public_id).catch(() => {});
+    }
+    res.json({ success: true, faculty: (await getPublicData()).faculty });
+  } catch {
     res.status(500).json({ error: 'Failed to delete faculty profile' });
   }
 });
 
 // ================= ADMIN GALLERY CRUD =================
 
-app.post('/api/admin/gallery', requireAdmin, (req, res) => {
+app.post('/api/admin/gallery', requireAdmin, async (req, res) => {
   try {
     const {
       title,
@@ -996,29 +1008,31 @@ app.post('/api/admin/gallery', requireAdmin, (req, res) => {
     } = req.body || {};
 
     if (!title) return res.status(400).json({ error: 'Gallery item title is required.' });
-    const savedImage = processImageUpload(image_url, 'gallery');
+    const uploaded = await processImageUpload(image_url, 'gallery', uploadsDir);
 
-    db.prepare(`
-      INSERT INTO gallery (title, category, description, image_url, is_placeholder)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(
-      String(title).trim(),
-      String(category).trim(),
-      String(description).trim(),
-      savedImage,
-      savedImage ? 0 : (is_placeholder ? 1 : 0)
+    await queryRun(
+      'INSERT INTO gallery (title, category, description, image_url, image_public_id, is_placeholder) VALUES (?, ?, ?, ?, ?, ?)',
+      [
+        String(title).trim(),
+        String(category).trim(),
+        String(description).trim(),
+        uploaded.url,
+        uploaded.publicId || '',
+        asDbBool(uploaded.url ? false : is_placeholder)
+      ]
     );
 
-    res.status(201).json({ success: true, gallery: getPublicData().gallery });
+    res.status(201).json({ success: true, gallery: (await getPublicData()).gallery });
   } catch (err) {
     console.error('Error uploading gallery item:', err);
-    res.status(500).json({ error: 'Failed to add gallery item' });
+    res.status(err.statusCode || 500).json({ error: err.message || 'Failed to add gallery item' });
   }
 });
 
-app.put('/api/admin/gallery/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/gallery/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
+    const existing = await queryGet('SELECT image_url, image_public_id FROM gallery WHERE id = ?', [id]);
     const {
       title,
       category,
@@ -1027,39 +1041,57 @@ app.put('/api/admin/gallery/:id', requireAdmin, (req, res) => {
       is_placeholder = false
     } = req.body || {};
 
-    const savedImage = processImageUpload(image_url, 'gallery');
+    const uploaded = await processImageUpload(image_url, 'gallery', uploadsDir);
+    const nextPublicId =
+      uploaded.storage === 'cloudinary'
+        ? uploaded.publicId
+        : uploaded.url === existing?.image_url
+          ? (existing?.image_public_id || '')
+          : '';
 
-    db.prepare(`
-      UPDATE gallery
-      SET title = ?, category = ?, description = ?, image_url = ?, is_placeholder = ?
-      WHERE id = ?
-    `).run(
-      String(title).trim(),
-      String(category).trim(),
-      String(description).trim(),
-      savedImage,
-      savedImage ? 0 : (is_placeholder ? 1 : 0),
-      id
+    await queryRun(
+      `UPDATE gallery
+       SET title = ?, category = ?, description = ?, image_url = ?, image_public_id = ?, is_placeholder = ?
+       WHERE id = ?`,
+      [
+        String(title).trim(),
+        String(category).trim(),
+        String(description).trim(),
+        uploaded.url,
+        nextPublicId,
+        asDbBool(uploaded.url ? false : is_placeholder),
+        id
+      ]
     );
 
-    res.json({ success: true, gallery: getPublicData().gallery });
+    if (existing?.image_public_id && existing.image_public_id !== nextPublicId) {
+      deleteFromCloudinary(existing.image_public_id).catch(() => {});
+    }
+
+    res.json({ success: true, gallery: (await getPublicData()).gallery });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update gallery item' });
+    console.error('Error updating gallery item:', err);
+    res.status(err.statusCode || 500).json({ error: err.message || 'Failed to update gallery item' });
   }
 });
 
-app.delete('/api/admin/gallery/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/gallery/:id', requireAdmin, async (req, res) => {
   try {
-    db.prepare('DELETE FROM gallery WHERE id = ?').run(Number(req.params.id));
-    res.json({ success: true, gallery: getPublicData().gallery });
-  } catch (err) {
+    const id = Number(req.params.id);
+    const existing = await queryGet('SELECT image_public_id FROM gallery WHERE id = ?', [id]);
+    await queryRun('DELETE FROM gallery WHERE id = ?', [id]);
+    if (existing?.image_public_id) {
+      deleteFromCloudinary(existing.image_public_id).catch(() => {});
+    }
+    res.json({ success: true, gallery: (await getPublicData()).gallery });
+  } catch {
     res.status(500).json({ error: 'Failed to delete gallery item' });
   }
 });
 
 // ================= ADMIN TESTIMONIALS CRUD =================
 
-app.post('/api/admin/testimonials', requireAdmin, (req, res) => {
+app.post('/api/admin/testimonials', requireAdmin, async (req, res) => {
   try {
     const {
       author_name,
@@ -1072,25 +1104,25 @@ app.post('/api/admin/testimonials', requireAdmin, (req, res) => {
 
     if (!author_name || !content) return res.status(400).json({ error: 'Author name and feedback content are required.' });
 
-    db.prepare(`
-      INSERT INTO testimonials (author_name, author_role, course_tag, content, rating, is_placeholder)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      String(author_name).trim(),
-      String(author_role).trim(),
-      String(course_tag).trim(),
-      String(content).trim(),
-      Number(rating) || 5,
-      is_placeholder ? 1 : 0
+    await queryRun(
+      'INSERT INTO testimonials (author_name, author_role, course_tag, content, rating, is_placeholder) VALUES (?, ?, ?, ?, ?, ?)',
+      [
+        String(author_name).trim(),
+        String(author_role).trim(),
+        String(course_tag).trim(),
+        String(content).trim(),
+        Number(rating) || 5,
+        asDbBool(is_placeholder)
+      ]
     );
 
-    res.status(201).json({ success: true, testimonials: getPublicData().testimonials });
-  } catch (err) {
+    res.status(201).json({ success: true, testimonials: (await getPublicData()).testimonials });
+  } catch {
     res.status(500).json({ error: 'Failed to add testimonial' });
   }
 });
 
-app.put('/api/admin/testimonials/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/testimonials/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const {
@@ -1102,64 +1134,74 @@ app.put('/api/admin/testimonials/:id', requireAdmin, (req, res) => {
       is_placeholder = false
     } = req.body || {};
 
-    db.prepare(`
-      UPDATE testimonials
-      SET author_name = ?, author_role = ?, course_tag = ?, content = ?, rating = ?, is_placeholder = ?
-      WHERE id = ?
-    `).run(
-      String(author_name).trim(),
-      String(author_role).trim(),
-      String(course_tag).trim(),
-      String(content).trim(),
-      Number(rating) || 5,
-      is_placeholder ? 1 : 0,
-      id
+    await queryRun(
+      `UPDATE testimonials
+       SET author_name = ?, author_role = ?, course_tag = ?, content = ?, rating = ?, is_placeholder = ?
+       WHERE id = ?`,
+      [
+        String(author_name).trim(),
+        String(author_role).trim(),
+        String(course_tag).trim(),
+        String(content).trim(),
+        Number(rating) || 5,
+        asDbBool(is_placeholder),
+        id
+      ]
     );
 
-    res.json({ success: true, testimonials: getPublicData().testimonials });
-  } catch (err) {
+    res.json({ success: true, testimonials: (await getPublicData()).testimonials });
+  } catch {
     res.status(500).json({ error: 'Failed to update testimonial' });
   }
 });
 
-app.delete('/api/admin/testimonials/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/testimonials/:id', requireAdmin, async (req, res) => {
   try {
-    db.prepare('DELETE FROM testimonials WHERE id = ?').run(Number(req.params.id));
-    res.json({ success: true, testimonials: getPublicData().testimonials });
-  } catch (err) {
+    await queryRun('DELETE FROM testimonials WHERE id = ?', [Number(req.params.id)]);
+    res.json({ success: true, testimonials: (await getPublicData()).testimonials });
+  } catch {
     res.status(500).json({ error: 'Failed to delete testimonial' });
   }
 });
 
 // ================= ADMIN ENQUIRIES MANAGEMENT =================
 
-app.get('/api/admin/enquiries', requireAdmin, (req, res) => {
+app.get('/api/admin/enquiries', requireAdmin, async (req, res) => {
   try {
-    const enquiries = db.prepare('SELECT * FROM enquiries ORDER BY id DESC').all();
+    const enquiries = (await queryAll('SELECT * FROM enquiries ORDER BY id DESC')).map(e => ({
+      ...e,
+      id: Number(e.id)
+    }));
     res.json({ enquiries });
-  } catch (err) {
+  } catch {
     res.status(500).json({ error: 'Failed to fetch enquiries' });
   }
 });
 
-app.put('/api/admin/enquiries/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/enquiries/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { status } = req.body || {};
-    db.prepare('UPDATE enquiries SET status = ? WHERE id = ?').run(String(status || 'Contacted'), id);
-    const enquiries = db.prepare('SELECT * FROM enquiries ORDER BY id DESC').all();
+    await queryRun('UPDATE enquiries SET status = ? WHERE id = ?', [String(status || 'Contacted'), id]);
+    const enquiries = (await queryAll('SELECT * FROM enquiries ORDER BY id DESC')).map(e => ({
+      ...e,
+      id: Number(e.id)
+    }));
     res.json({ success: true, enquiries });
-  } catch (err) {
+  } catch {
     res.status(500).json({ error: 'Failed to update enquiry status' });
   }
 });
 
-app.delete('/api/admin/enquiries/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/enquiries/:id', requireAdmin, async (req, res) => {
   try {
-    db.prepare('DELETE FROM enquiries WHERE id = ?').run(Number(req.params.id));
-    const enquiries = db.prepare('SELECT * FROM enquiries ORDER BY id DESC').all();
+    await queryRun('DELETE FROM enquiries WHERE id = ?', [Number(req.params.id)]);
+    const enquiries = (await queryAll('SELECT * FROM enquiries ORDER BY id DESC')).map(e => ({
+      ...e,
+      id: Number(e.id)
+    }));
     res.json({ success: true, enquiries });
-  } catch (err) {
+  } catch {
     res.status(500).json({ error: 'Failed to delete enquiry' });
   }
 });
@@ -1172,6 +1214,8 @@ app.use('/api', (req, res) => {
 // ================= FRONTEND SERVING (VITE / STATIC) =================
 
 async function startServer() {
+  await initDb();
+
   const distPath = path.join(__dirname, '..', 'dist');
   const useStaticDist = process.env.VITE_DEV !== 'true' && fs.existsSync(path.join(distPath, 'index.html'));
 

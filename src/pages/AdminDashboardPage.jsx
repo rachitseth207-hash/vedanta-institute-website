@@ -26,6 +26,19 @@ import { useInstitute } from '../context/InstituteContext';
 
 // Authentication uses HttpOnly session cookies managed exclusively by the backend.
 
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+
+function validateImageFile(file) {
+  if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+    return 'Unsupported format. Please select a JPG, PNG, or WebP image.';
+  }
+  if (file.size > MAX_IMAGE_SIZE_BYTES) {
+    return 'Image is too large. Maximum allowed size is 5 MB.';
+  }
+  return '';
+}
+
 // Helper to convert uploaded File to Base64 data URL
 function fileToDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -51,6 +64,7 @@ export default function AdminDashboardPage() {
   const [authChecking, setAuthChecking] = useState(true);
   const [currentAdmin, setCurrentAdmin] = useState(null);
   const [emailAllowlistEnabled, setEmailAllowlistEnabled] = useState(false);
+  const [storageStatus, setStorageStatus] = useState(null);
   const [loginForm, setLoginForm] = useState({ email: '', password: '' });
   const [loginError, setLoginError] = useState('');
   const [activeTab, setActiveTab] = useState('enquiries');
@@ -213,6 +227,7 @@ export default function AdminDashboardPage() {
           setAuthVerified(true);
           setCurrentAdmin(data.displayName || 'Authorized Admin');
           setEmailAllowlistEnabled(Boolean(data.emailAllowlistEnabled));
+          if (data.storage) setStorageStatus(data.storage);
           loadEnquiries();
           loadAccounts();
         } else {
@@ -251,6 +266,7 @@ export default function AdminDashboardPage() {
         setLoginForm({ email: '', password: '' });
         setAuthVerified(true);
         setCurrentAdmin(data.displayName || 'Authorized Admin');
+        if (data.storage) setStorageStatus(data.storage);
         await loadEnquiries();
         await loadAccounts();
       }
@@ -572,6 +588,9 @@ export default function AdminDashboardPage() {
         photo_url: ''
       });
       showNotice(editingFacultyId ? 'Faculty profile updated!' : 'Faculty profile added!');
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      showNotice(errData.error || 'Could not save faculty profile.', 'error');
     }
   };
 
@@ -598,7 +617,10 @@ export default function AdminDashboardPage() {
         description: '',
         image_url: ''
       });
-      showNotice('Gallery photograph uploaded!');
+      showNotice('Gallery photograph uploaded permanently!');
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      showNotice(errData.error || 'Could not upload gallery image.', 'error');
     }
   };
 
@@ -892,7 +914,13 @@ export default function AdminDashboardPage() {
               Vedanta Institute — Admin Dashboard
             </h1>
             <p className="text-xs sm:text-sm text-white/75 mt-0.5">
-              All changes made here are saved immediately to the SQLite database and reflected live across the website.
+              {storageStatus?.database === 'supabase-postgres'
+                ? 'Connected to Supabase Postgres'
+                : 'Running on local SQLite fallback'}
+              {' · '}
+              {storageStatus?.mediaStorage === 'cloudinary'
+                ? 'Images saved permanently on Cloudinary'
+                : 'Images using local disk fallback'}
             </p>
           </div>
 
@@ -1506,10 +1534,16 @@ export default function AdminDashboardPage() {
                   </label>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp"
                     onChange={async e => {
                       const file = e.target.files?.[0];
                       if (file) {
+                        const validationErr = validateImageFile(file);
+                        if (validationErr) {
+                          showNotice(validationErr, 'error');
+                          e.target.value = '';
+                          return;
+                        }
                         const dataUrl = await fileToDataUrl(file);
                         setFacultyForm(prev => ({ ...prev, photo_url: dataUrl }));
                       }
@@ -1653,10 +1687,16 @@ export default function AdminDashboardPage() {
                   </label>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp"
                     onChange={async e => {
                       const file = e.target.files?.[0];
                       if (file) {
+                        const validationErr = validateImageFile(file);
+                        if (validationErr) {
+                          showNotice(validationErr, 'error');
+                          e.target.value = '';
+                          return;
+                        }
                         const dataUrl = await fileToDataUrl(file);
                         setGalleryForm(prev => ({ ...prev, image_url: dataUrl }));
                       }
